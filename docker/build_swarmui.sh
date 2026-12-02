@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds SwarmUI (and, for BACKEND=hartsyinference, the HartsyInference extension) at pinned commits.
+# Builds SwarmUI (and, for BACKEND=hartsyinference, the HartsyInference extension, through build_extension.sh)
+# at pinned commits.
 # Runs in the .NET SDK stage; the runtime image only ever receives the build output.
 set -euo pipefail
 
@@ -24,21 +25,10 @@ case "$BACKEND" in
         ;;
     hartsyinference)
         : "${HARTSYINFERENCE_REPO:?}" "${HARTSYINFERENCE_REF:?}"
-        ext=src/Extensions/SwarmUI-HartsyInference
-        fetch_ref "$ext" "$HARTSYINFERENCE_REPO" "$HARTSYINFERENCE_REF"
-        # Reproduce SwarmUI's own extension build exactly (Core/ExtensionsManager.cs BuildExtension):
-        # it skips building only when this precise output file exists, named after the extension's
-        # git HEAD. Getting the name wrong means every cold worker rebuilds, and the runtime image has
-        # no SDK to rebuild with.
-        hash="$(git -C "$ext" rev-parse HEAD | cut -c1-8)"
-        dll=SwarmExtensionSwarmUI-HartsyInference
-        dotnet build "$(ls "$ext"/*.csproj)" -c Release -o "/opt/swarmui/src/bin/extensions/$dll/" \
-            "-p:BaseIntermediateOutputPath=/opt/swarmui/src/obj/extensions/$dll/;TargetName=$dll-$hash"
-        test -f "/opt/swarmui/src/bin/extensions/$dll/$dll-$hash.dll"
-        # The engine floats to the newest published version; record which one this image got.
-        engine="$(grep -o '"HartsyInference/[^"]*"' "/opt/swarmui/src/obj/extensions/$dll/project.assets.json" | head -1 | cut -d/ -f2 | tr -d '"' || true)"
-        echo "${engine:-unknown}" > /opt/swarmui/src/bin/hartsyinference-engine-version
-        echo "HartsyInference extension $(git -C "$ext" rev-parse --short HEAD), engine ${engine:-unknown} (CI resolved ${HARTSYINFERENCE_ENGINE:-latest})"
+        # "latest" (a local build with the defaults) leaves the engine floating; CI always passes the version to pin.
+        engine="${HARTSYINFERENCE_ENGINE:-latest}"
+        if [ "$engine" = latest ]; then engine=""; fi
+        bash "$(dirname "$0")/build_extension.sh" SwarmUI-HartsyInference "$HARTSYINFERENCE_REPO" "$HARTSYINFERENCE_REF" "$engine"
         ;;
     *)
         echo "Unknown BACKEND '$BACKEND' (expected comfyui or hartsyinference)" >&2

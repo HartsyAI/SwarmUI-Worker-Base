@@ -1,0 +1,8 @@
+<!-- Imported after an extension's own project by build_extension.sh, through CustomAfterMicrosoftCommonTargets.
+     Extensions reference the HartsyInference engine as Version="*-*", which takes whatever is newest on nuget.org
+     at build time. This replaces that with one exact version, so an image is built on the engine it names. -->
+<Project>
+  <ItemGroup Condition="'$(HartsyEngineVersion)' != ''">
+    <PackageReference Update="HartsyInference" Version="$(HartsyEngineVersion)" />
+  </ItemGroup>
+</Project>

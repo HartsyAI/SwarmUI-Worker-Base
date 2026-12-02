@@ -115,3 +115,30 @@ def test_cleanup_keeps_only_the_backend_config_and_what_the_image_asked_for(tmp_
     assert not (tmp_path / "Output").exists()
     prewarm.clean_runtime_state()
     assert [p.name for p in data.iterdir()] == ["Backends.fds"]
+
+
+# ── write_manifest.py ────────────────────────────────────────────────────────
+
+manifest = load("write_manifest")
+COLLECTED = {"python": "3.12.3", "extensions": [], "engines": [], "environments": {"worker": ["pip==26.3"], "comfyui": []}}
+
+
+def test_the_base_build_starts_the_manifest():
+    made = manifest.update(None, COLLECTED, "base", "1.0.0", "abc", {"backend": "comfyui"}, "2026-12-02T00:00:00Z")
+    assert made["schema"] == 1 and made["provider"] == "base" and made["python"] == "3.12.3"
+    assert made["facts"] == {"backend": "comfyui"}
+    assert made["layers"] == [{"provider": "base", "version": "1.0.0", "revision": "abc", "built": "2026-12-02T00:00:00Z"}]
+
+
+def test_an_image_built_on_top_adds_a_layer_and_rereads_the_image():
+    base = manifest.update(None, COLLECTED, "base", "1.0.0", "abc", {"backend": "comfyui", "cuda_image": "x@sha256:1"}, "t1")
+    later = dict(COLLECTED, extensions=[{"folder": "SwarmUI-AudioLab", "engine": "2.0.0"}], engines=["2.0.0"])
+    made = manifest.update(base, later, "runpod", "2.0.0", "", {"base_image": "base@sha256:2"}, "t2")
+    assert made["provider"] == "runpod"
+    assert [layer["provider"] for layer in made["layers"]] == ["base", "runpod"]
+    # An empty value is left out of a layer rather than recorded as known.
+    assert "revision" not in made["layers"][1]
+    assert made["facts"] == {"backend": "comfyui", "cuda_image": "x@sha256:1", "base_image": "base@sha256:2"}
+    assert made["extensions"] == later["extensions"] and made["engines"] == ["2.0.0"]
+    # The earlier manifest is not changed in place.
+    assert len(base["layers"]) == 1 and "base_image" not in base["facts"]
