@@ -105,7 +105,7 @@ class WorkerConfig:
     poll_interval: float
     """Seconds between activity checks."""
     boot_timeout: float
-    """Longest SwarmUI may take to start answering."""
+    """Longest SwarmUI may take to start answering, and then the longest the worker waits for its backends to run."""
     tls_cert: str
     """PEM certificate for the gateway, or empty for plain HTTP (e.g. behind RunPod's HTTPS proxy).
     Vast.ai instances provide one at /etc/instance.crt, signed by Vast's root CA."""

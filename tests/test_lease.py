@@ -199,3 +199,54 @@ def test_no_backend_and_a_silent_api_are_told_apart(tmp_path, monkeypatch):
     sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[RuntimeError("connection refused")]))
     wait_for_backends(sup, deadline=250.0)
     assert sup.backend_state.status == BACKENDS_UNKNOWN and "connection refused" in sup.backend_state.error
+
+
+def test_start_gives_the_backends_a_window_of_their_own(tmp_path, monkeypatch):
+    """Preparing the models and starting SwarmUI must not eat the time the backends get to come up."""
+    import swarmui_worker.supervisor as supervisor_mod
+    from swarmui_worker.models import ModelState
+
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("running")]), SWARMUI_BOOT_TIMEOUT="100")
+    clock = [1000.0]
+    monkeypatch.setattr(supervisor_mod.time, "monotonic", lambda: clock[0])
+
+    def prepare(*args):
+        clock[0] += 90  # a slow volume walk
+        return "", ModelState("empty", "", 0)
+
+    class Gateway:
+        async def set_token(self, token): pass
+        async def start(self, *args): pass
+        def set_upstream_ready(self, ready): pass
+
+    class Process:
+        running = True
+        async def start(self): pass
+        async def wait_until_up(self, api, timeout): clock[0] += 5
+
+    seen = []
+
+    async def wait(deadline):
+        seen.append(deadline - clock[0])
+
+    monkeypatch.setattr(supervisor_mod, "prepare_model_root", prepare)
+    monkeypatch.setattr(supervisor_mod, "write_settings", lambda *a: None)
+    sup.gateway, sup.process = Gateway(), Process()
+    monkeypatch.setattr(sup, "_wait_for_backends", wait)
+    asyncio.run(sup.start())
+    assert seen == [100.0]  # the full boot timeout, not what was left of it after 95 seconds
+
+
+def test_swarmuis_output_reaches_the_error_capture_whatever_the_log_level():
+    from swarmui_worker.swarm import SwarmProcess, swarm_log
+    from swarmui_worker.supervisor import RecentErrors
+
+    errors = RecentErrors()
+    process = SwarmProcess("/nowhere", 7801, on_line=errors.feed)
+    previous = swarm_log.level
+    swarm_log.setLevel(logging.CRITICAL)  # as SWARMUI_LOG_LEVEL=ERROR would leave the info-level relay
+    try:
+        process._relay_line("12:00:00.000 [Error] backend exploded")
+    finally:
+        swarm_log.setLevel(previous)
+    assert errors.text() == "backend exploded"

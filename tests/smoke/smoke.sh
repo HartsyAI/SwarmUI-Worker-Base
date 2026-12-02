@@ -143,8 +143,11 @@ swarm_env="$(docker exec "$NAME" sh -c 'for e in /proc/[0-9]*/environ; do p="${e
 grep -qF -e "SWARMUI_WORKER_CONFIG" -e "$TOKEN" -e "$CONFIG" <<< "$swarm_env" && fail "the worker config reached SwarmUI's environment"
 
 echo "Checking SwarmUI listens on loopback only..."
-docker exec "$NAME" sh -c "curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://\$(hostname -i | cut -d' ' -f1):7810/ || true" \
-    | grep -qv "^[23]" || fail "SwarmUI's internal port answers on a non-loopback address"
+addr="$(docker exec "$NAME" sh -c "hostname -i | cut -d' ' -f1")"
+[ -n "$addr" ] || fail "could not read the container's own address"
+code="$(docker exec "$NAME" curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$addr:7810/" || true)"
+# 000 is a refused connection; any HTTP answer, whatever its status, means SwarmUI listens beyond loopback.
+[ "$code" = "000" ] || fail "SwarmUI's internal port answers on a non-loopback address ($addr): HTTP $code"
 
 save_logs "$NAME" smoke-container.log
 docker rm -f "$NAME" > /dev/null 2>&1 || true

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import aiohttp
 
@@ -94,7 +94,10 @@ class SwarmApi:
 class SwarmProcess:
     """Owns the SwarmUI child process."""
 
-    def __init__(self, swarm_dir: str, port: int, extra_args: Optional[list[str]] = None):
+    def __init__(self, swarm_dir: str, port: int, extra_args: Optional[list[str]] = None,
+                 on_line: Optional[Callable[[str], None]] = None):
+        self._on_line = on_line
+        """Gets every line SwarmUI prints, before the log level decides whether it is logged."""
         self._swarm_dir = swarm_dir
         self._port = port
         self._extra_args = list(extra_args or [])
@@ -134,11 +137,16 @@ class SwarmProcess:
                 lines.append(pending)
                 pending = b""
             for raw in lines:
-                line = raw.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    swarm_log.info("%s", line)
+                self._relay_line(raw.decode("utf-8", errors="replace").rstrip())
         if pending.strip():
-            swarm_log.info("%s", pending.decode("utf-8", errors="replace").rstrip())
+            self._relay_line(pending.decode("utf-8", errors="replace").rstrip())
+
+    def _relay_line(self, line: str) -> None:
+        if not line:
+            return
+        if self._on_line is not None:
+            self._on_line(line)
+        swarm_log.info("%s", line)
 
     async def wait_until_up(self, api: SwarmApi, timeout: float) -> None:
         """Blocks until SwarmUI answers, the process dies, or the timeout passes."""

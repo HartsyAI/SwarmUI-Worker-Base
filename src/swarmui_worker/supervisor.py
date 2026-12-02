@@ -32,7 +32,7 @@ from .config import WorkerConfig, generate_token
 from .gateway import Gateway
 from .idle import REASON_EXITED, REASON_UNRESPONSIVE, IdleMonitor, is_busy
 from .models import MODELS_NONE, ModelState, prepare_model_root
-from .swarm import SwarmApi, SwarmProcess, swarm_log, write_settings
+from .swarm import SwarmApi, SwarmProcess, write_settings
 
 log = logging.getLogger("swarmui_worker.supervisor")
 
@@ -91,7 +91,10 @@ class RecentErrors(logging.Handler):
         self._lines: collections.deque[str] = collections.deque(maxlen=keep)
 
     def emit(self, record: logging.LogRecord) -> None:
-        line = record.getMessage()
+        self.feed(record.getMessage())
+
+    def feed(self, line: str) -> None:
+        """Takes one line of SwarmUI's output, whatever level the worker's own logging is set to."""
         if "[Error]" in line:
             self._lines.append(line.split("[Error]", 1)[1].strip())
 
@@ -117,15 +120,16 @@ class Supervisor:
         self.config = config
         self.gateway = Gateway(config.swarm_port, allow_url_login=config.allow_url_login)
         self.api = SwarmApi(config.swarm_port)
+        self._errors = RecentErrors()
         self.process = SwarmProcess(config.swarm_dir, config.swarm_port,
-                                    ["--loglevel", config.swarm_log_level] if config.swarm_log_level else None)
+                                    ["--loglevel", config.swarm_log_level] if config.swarm_log_level else None,
+                                    on_line=self._errors.feed)
         self._lease_number = 0
         self._lease_active = False
         self._stopping = False
         self._retired = False
         self._model_state = ModelState(MODELS_NONE, "", 0)
         self._backend_state = BackendState(BACKENDS_UNKNOWN)
-        self._errors = RecentErrors()
 
     async def start(self) -> None:
         """Prepares models and settings, starts the gateway and SwarmUI, and waits for SwarmUI and then its backends.
@@ -134,7 +138,6 @@ class Supervisor:
         backend does not raise: the worker stays up so a lease can report why, where a crash loop would
         never answer a lease at all.
         """
-        deadline = time.monotonic() + self.config.boot_timeout
         model_root, self._model_state = await asyncio.to_thread(
             prepare_model_root, self.config.model_root, self.config.shadow_models, self.config.shadow_root,
             os.path.join(self.config.swarm_dir, "Models"), self.config.volume_path, self.config.volume_mounts)
@@ -143,12 +146,12 @@ class Supervisor:
             await self.gateway.set_token(self.config.token)
         await self.gateway.start(self.config.public_host, self.config.public_port,
                                  self.config.tls_cert, self.config.tls_key)
-        swarm_log.addHandler(self._errors)
         await self.process.start()
         await self.process.wait_until_up(self.api, self.config.boot_timeout)
         self.gateway.set_upstream_ready(True)
         log.info("SwarmUI is up; waiting for its backends")
-        await self._wait_for_backends(deadline)
+        # The backends get a window of their own, so preparing models and starting SwarmUI cannot use it up.
+        await self._wait_for_backends(time.monotonic() + self.config.boot_timeout)
 
     async def check_backends(self) -> BackendState:
         """Asks SwarmUI how its backends are doing, and remembers the answer."""
@@ -310,7 +313,6 @@ class Supervisor:
     async def stop(self) -> None:
         """Stops the gateway and SwarmUI."""
         self._stopping = True
-        swarm_log.removeHandler(self._errors)
         await self.gateway.stop()
         await self.process.stop()
         await self.api.close()
