@@ -26,9 +26,16 @@ BASE="http://127.0.0.1:${PORT}"
 MODELS="$(mktemp -d)"
 FIXTURE="Stable-Diffusion/smoke-fixture.safetensors"
 
+save_logs() {
+    # Only while the container exists: after it is removed this would overwrite a saved log with an error.
+    if docker inspect "$1" > /dev/null 2>&1; then
+        docker logs "$1" > "$2" 2>&1 || true
+    fi
+}
+
 cleanup() {
-    docker logs "$NAME" > smoke-container.log 2>&1 || true
-    docker logs "$OFFLINE" > smoke-offline.log 2>&1 || true
+    save_logs "$NAME" smoke-container.log
+    save_logs "$OFFLINE" smoke-offline.log
     docker rm -f "$NAME" "$OFFLINE" > /dev/null 2>&1 || true
     rm -rf "$MODELS"
 }
@@ -139,13 +146,16 @@ echo "Checking SwarmUI listens on loopback only..."
 docker exec "$NAME" sh -c "curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://\$(hostname -i | cut -d' ' -f1):7810/ || true" \
     | grep -qv "^[23]" || fail "SwarmUI's internal port answers on a non-loopback address"
 
+save_logs "$NAME" smoke-container.log
 docker rm -f "$NAME" > /dev/null 2>&1 || true
 
 echo "Starting again with no network, backends on CPU..."
 # The image ships its backends in their GPU form; rewrite them as the build's own prewarm boot does.
 # An image with extra backends keeps their list at /build/extra-backends.json.
+# SwarmUI runs at debug level here, the only level at which it says what it installs.
 # shellcheck disable=SC2016
-docker run -d --name "$OFFLINE" --network none -e SWARMUI_WORKER_CONFIG="$CONFIG" --entrypoint /bin/sh "$IMAGE" -c '
+docker run -d --name "$OFFLINE" --network none -e SWARMUI_WORKER_CONFIG="$CONFIG" -e SWARMUI_SWARM_LOG_LEVEL=debug \
+    --entrypoint /bin/sh "$IMAGE" -c '
     extra=""
     if [ -f /build/extra-backends.json ]; then extra="--extra /build/extra-backends.json"; fi
     python3 /build/backends.py "$1" --prewarm $extra && exec /opt/worker/venv/bin/python -m swarmui_worker
@@ -162,5 +172,11 @@ for _ in $(seq 1 180); do
     sleep 5
 done
 [ -n "$ready" ] || fail "the backends never reached running without a network"
+
+echo "Checking the cold start installed nothing..."
+# SwarmUI does not notice when a pip call fails, so a package it wants and cannot install is retried at
+# every cold start: a silent delay, and a network dependency. The build is meant to leave none wanted.
+installs="$(grep -oE "(Installing|Updating) '[^']+' for ComfyUI" <<< "$logs" | sort -u || true)"
+[ -z "$installs" ] || fail "SwarmUI tried to install packages at a cold start: $installs"
 
 echo "SMOKE PASS ($BACKEND)"

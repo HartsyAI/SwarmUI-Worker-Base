@@ -43,9 +43,10 @@ def comfyui(prewarm: bool) -> dict[str, Any]:
 def hartsyinference(prewarm: bool) -> dict[str, Any]:
     """The HartsyInference backend.
 
-    A worker runs it on CUDA only, never `auto`: on a GPU driver the engine cannot use, `auto` would fall
-    back to the CPU, and someone would pay GPU prices for CPU inference without being told. With `cuda`
-    the backend goes to errored instead, which the worker reports.
+    A worker runs it on CUDA, stated outright instead of `auto`. These are CUDA images on rented NVIDIA
+    GPUs, so anything else `auto` could settle on is a mistake: someone would pay GPU prices for a slower
+    path without being told. With `cuda`, a GPU driver the engine cannot use makes the backend errored at
+    startup, which the worker reports. (The extension also refuses to fall back to the CPU on its own.)
     """
     return {"type": "hartsyinference", "title": "HartsyInference", "settings": {
         "ComputeBackend": "cpu" if prewarm else "cuda",

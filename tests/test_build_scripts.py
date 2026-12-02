@@ -102,6 +102,16 @@ def test_every_silent_load_failure_fails_the_build(line):
     assert len(problems) == 1 and line.strip() in problems[0]
 
 
+def test_a_failed_pip_install_by_swarmui_fails_the_build():
+    ok = "[Debug] [ComfyUI (Installing 'kornia')/STDOUT] Successfully installed kornia-0.8.1"
+    bad = "[Debug] [ComfyUI (Updating 'numpy')/STDERR] ERROR: Cannot install numpy==1.26.4 because these package versions have conflicting dependencies."
+    assert prewarm.find_problems([LOADED, ok], ["SwarmUI-HartsyInference"]) == []
+    problems = prewarm.find_problems([LOADED, ok, bad], ["SwarmUI-HartsyInference"])
+    assert len(problems) == 1 and "failed to install" in problems[0] and "numpy==1.26.4" in problems[0]
+    # An error line from anything else is not a pip failure.
+    assert prewarm.find_problems([LOADED, "[Debug] [ComfyUI-0/STDERR] ERROR: lora key not loaded"], []) == []
+
+
 def test_cleanup_keeps_only_the_backend_config_and_what_the_image_asked_for(tmp_path, monkeypatch):
     monkeypatch.setattr(prewarm, "SWARM_DIR", str(tmp_path))
     data = tmp_path / "Data"

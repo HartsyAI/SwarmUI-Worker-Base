@@ -182,6 +182,24 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # A candidate is what gets tested and then released as it is. Building it again for the same commit would put
+      # a different image under the same name, and the release could then ship one nobody tested.
+      - name: Refuse to replace this commit's release candidate
+        if: env.CAN_PUSH == 'true' && github.event_name == 'workflow_dispatch'
+        run: |
+          candidate="docker://docker.io/kalebbroo/swarmui-worker-base:rc-${{ steps.version.outputs.version }}-${{ matrix.backend }}"
+          if info="$(skopeo inspect --override-os linux --override-arch amd64 "$candidate" 2> inspect.err)"; then
+            built_from="$(jq -r '.Labels["org.opencontainers.image.revision"] // ""' <<< "$info")"
+            if [ "$built_from" = "$GITHUB_SHA" ]; then
+              echo "::error::A release candidate for this version already exists for this commit, and may be under test. Release it, or make the change you need on main and build a candidate from the new commit."
+              exit 1
+            fi
+            echo "Replacing the candidate built from $built_from."
+          elif ! grep -qi "manifest unknown" inspect.err; then
+            echo "::error::Could not tell whether a candidate already exists: $(cat inspect.err)"
+            exit 1
+          fi
+
       # Pushes the exact image the lock check, smoke test and scan just passed, rather than rebuilding it.
       - name: Push
         if: env.CAN_PUSH == 'true'

@@ -39,6 +39,19 @@ def _get_int(env: Mapping[str, str], name: str, default: int, minimum: int, maxi
     return value
 
 
+SWARM_LOG_LEVELS = ("verbose", "debug", "info", "init", "warning", "error", "none")
+"""The values SwarmUI's --loglevel takes."""
+
+
+def _get_choice(env: Mapping[str, str], name: str, default: str, choices: tuple[str, ...]) -> str:
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in choices:
+        raise ConfigError(f"{name} must be one of {', '.join(choices)}, got '{raw}'")
+    return raw
+
+
 def _get_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
     raw = env.get(name)
     if raw is None or raw.strip() == "":
@@ -99,6 +112,8 @@ class WorkerConfig:
     """Emit one JSON object per log line."""
     log_level: str
     """Python log level name."""
+    swarm_log_level: str
+    """SwarmUI's own log level, or empty for SwarmUI's default. `debug` shows what its backends do while they start."""
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "WorkerConfig":
@@ -139,4 +154,5 @@ class WorkerConfig:
             allow_url_login=_get_bool(env, "SWARMUI_WORKER_ALLOW_URL_LOGIN", False),
             log_json=_get_bool(env, "SWARMUI_LOG_JSON", True),
             log_level=env.get("SWARMUI_LOG_LEVEL", "INFO").upper(),
+            swarm_log_level=_get_choice(env, "SWARMUI_SWARM_LOG_LEVEL", "", SWARM_LOG_LEVELS),
         )

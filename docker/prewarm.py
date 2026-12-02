@@ -50,6 +50,11 @@ FORBIDDEN = (
     ("module for custom nodes:", "a ComfyUI custom node failed to import"),
 )
 
+# SwarmUI relays pip's output under these names when it installs or updates one of ComfyUI's packages
+# (ComfyUISelfStartBackend.cs). It does not check pip's result: a failed install is logged and forgotten,
+# and tried again at every cold start.
+_PIP_CALL = ("ComfyUI (Installing", "ComfyUI (Updating")
+
 # SwarmUI logs this, with the project file's path, for each extension it loads without building.
 _LOADED = "Don't need to rebuild extension"
 
@@ -70,8 +75,11 @@ def find_problems(lines: Sequence[str], expected_extensions: Iterable[str]) -> l
     problems: list[str] = []
     seen: set[str] = set()
     for line in lines:
-        for needle, meaning in FORBIDDEN:
-            if needle in line and (meaning, line) not in seen:
+        meanings = [meaning for needle, meaning in FORBIDDEN if needle in line]
+        if "ERROR:" in line and any(call in line for call in _PIP_CALL):
+            meanings.append("a package SwarmUI installs for ComfyUI failed to install (does it conflict with the lock file?)")
+        for meaning in meanings:
+            if (meaning, line) not in seen:
                 seen.add((meaning, line))
                 problems.append(f"{meaning}: {line.strip()[:400]}")
     for folder in expected_extensions:

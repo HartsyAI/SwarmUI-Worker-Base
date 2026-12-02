@@ -27,6 +27,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from . import logs
 from .config import WorkerConfig, generate_token
 from .gateway import Gateway
 from .idle import REASON_EXITED, REASON_UNRESPONSIVE, IdleMonitor, is_busy
@@ -95,8 +96,8 @@ class RecentErrors(logging.Handler):
             self._lines.append(line.split("[Error]", 1)[1].strip())
 
     def text(self, last: int = 3, limit: int = 600) -> str:
-        """The newest lines, oldest first, cut to a size that fits a lease reply."""
-        return " | ".join(list(self._lines)[-last:])[-limit:]
+        """The newest lines, oldest first, cut to a size that fits a lease reply. Secrets are redacted, as in the logs."""
+        return logs.redact(" | ".join(list(self._lines)[-last:]))[-limit:]
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,8 @@ class Supervisor:
         self.config = config
         self.gateway = Gateway(config.swarm_port, allow_url_login=config.allow_url_login)
         self.api = SwarmApi(config.swarm_port)
-        self.process = SwarmProcess(config.swarm_dir, config.swarm_port)
+        self.process = SwarmProcess(config.swarm_dir, config.swarm_port,
+                                    ["--loglevel", config.swarm_log_level] if config.swarm_log_level else None)
         self._lease_number = 0
         self._lease_active = False
         self._stopping = False

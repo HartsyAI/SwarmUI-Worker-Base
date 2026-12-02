@@ -294,6 +294,24 @@ def test_lease_limits_honor_client_values_within_bounds():
     assert sup.lease_limits(1, 99999, 99999) == (5.0, 3600.0, 3600.0)
 
 
+def test_swarmui_log_level_is_optional_and_checked():
+    assert WorkerConfig.from_env({}).swarm_log_level == ""
+    assert WorkerConfig.from_env({"SWARMUI_SWARM_LOG_LEVEL": " Debug "}).swarm_log_level == "debug"
+    with pytest.raises(ConfigError, match="SWARMUI_SWARM_LOG_LEVEL"):
+        WorkerConfig.from_env({"SWARMUI_SWARM_LOG_LEVEL": "loud"})
+
+
+def test_recent_errors_redacts_secrets():
+    logs.register_secret("s3cret-worker-token-value-0123456789")
+    try:
+        errors = RecentErrors()
+        errors.emit(logging.LogRecord("swarmui", logging.INFO, "", 0, "%s",
+                                      ("12:00:00.000 [Error] refused s3cret-worker-token-value-0123456789",), None))
+        assert "s3cret" not in errors.text() and "refused" in errors.text()
+    finally:
+        logs.forget_secret("s3cret-worker-token-value-0123456789")
+
+
 # ── worker settings ──────────────────────────────────────────────────────────
 
 def test_settings_turn_off_the_update_check_and_set_the_model_root(tmp_path):

@@ -18,7 +18,7 @@ The workers are designed for the [Cloud Backends](https://github.com/HartsyAI/Sw
 - **Starts clean for every lease.** A new lease gets a new token. Ending a lease closes every open connection, interrupts anything still generating, and wipes outputs, so the next holder of a warm worker cannot reach the previous one's session or images.
 - **Fails safe.** If SwarmUI stops answering for five minutes (or the idle window, if longer), the lease ends. If SwarmUI exits, the worker process exits too, so the provider replaces it.
 - **Keeps shared model storage safe.** When models live on a volume shared by several workers, each worker reads them through a private tree of symlinks, so SwarmUI's per-folder metadata databases are never written to shared storage.
-- **Says what it can do.** A worker is ready when its backends are running, not just when SwarmUI answers. It keeps the state of its backends (running, still loading, or errored with SwarmUI's last error lines) and of its models (no model root, an empty one, how many model files, or a root it could not use), for a provider adapter to pass on. A backend that cannot use the GPU is errored: HartsyInference is set to CUDA only, so it never quietly runs on the CPU.
+- **Says what it can do.** A worker is ready when its backends are running, not just when SwarmUI answers. It keeps the state of its backends (running, still loading, or errored with SwarmUI's last error lines) and of its models (no model root, an empty one, how many model files, or a root it could not use), for a provider adapter to pass on. A backend that cannot use the GPU is errored, never quietly running on the CPU: HartsyInference is set to CUDA outright.
 - **Starts fast, with no network.** SwarmUI, the backend, and every Python dependency the backend installs on first run are baked in. Auto-update and SwarmUI's update check are off. CI starts every image with networking disabled and requires its backends to come up.
 - **Is built from pinned inputs.** Both base images by digest, SwarmUI and ComfyUI by commit, both Python environments by lock file, and the HartsyInference engine by exact version. Each image carries a [build manifest](#build-manifest) saying what it was built from.
 
@@ -85,6 +85,7 @@ The worker keeps this value out of its logs, and out of the environment of Swarm
 | `SWARMUI_POLL_INTERVAL` | `5` | Seconds between activity checks. |
 | `SWARMUI_DIR` | `/opt/swarmui` | The SwarmUI install. Outputs under its `Output` folder are wiped between leases. |
 | `SWARMUI_LOG_JSON` / `SWARMUI_LOG_LEVEL` | `true` / `INFO` | JSON log lines for collectors, and the log level. Tokens are always redacted. |
+| `SWARMUI_SWARM_LOG_LEVEL` | SwarmUI's default | SwarmUI's own log level (`debug`, `info`, `warning`, ...). `debug` shows what its backends do while they start, including ComfyUI's output. |
 
 ## Building
 
@@ -195,7 +196,7 @@ The smoke test starts the image twice: once as shipped with a model folder mount
 
 A release is a tested image given its release tags. Nothing is built for it.
 
-1. From `main`, run the **CI** workflow by hand with the release version, for example `1.0.0`. It builds, tests and pushes `rc-1.0.0-<backend>`.
+1. From `main`, run the **CI** workflow by hand with the release version, for example `1.0.0`. It builds, tests and pushes `rc-1.0.0-<backend>`. It will not replace a candidate it already pushed for the same commit, since that one may be under test; a candidate from an older commit is replaced.
 2. Test those images on real GPUs.
 3. Tag the commit they were built from `v1.0.0` and push the tag. The **Release** workflow copies each candidate, by digest, to `1.0.0-<backend>` and `1.0-<backend>`.
 

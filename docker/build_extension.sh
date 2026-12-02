@@ -81,8 +81,8 @@ rm -rf "$ext/bin" "$ext/obj"
 
 # Which engine the build really got, from NuGet's own record of the restore.
 restored="$(grep -o '"HartsyInference/[^"]*"' "$swarm/src/obj/extensions/$dll/project.assets.json" 2> /dev/null | head -1 | cut -d/ -f2 | tr -d '"' || true)"
-if [ -n "$engine" ] && [ -n "$restored" ] && [ "$restored" != "$engine" ]; then
-    echo "Extension '$folder' was built on HartsyInference engine $restored, not the pinned $engine" >&2
+if [ -n "$engine" ] && [ "$restored" != "$engine" ]; then
+    echo "Extension '$folder' was to be built on HartsyInference engine $engine, but the build restored '${restored:-none}'" >&2
     exit 1
 fi
 
