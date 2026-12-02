@@ -1,17 +1,29 @@
 name: CI
 
+# Builds and tests the image for each backend, and publishes what passed:
+#   pull request            -> pr-<number>-<backend>
+#   push to main            -> edge-<backend>
+#   manual run with a       -> rc-<version>-<backend>, a release candidate. Run it from main.
+#   release version
+# This workflow never publishes a release tag. A release is a tested candidate promoted as it is,
+# by the Release workflow, when its v<version> tag is pushed. Nothing is rebuilt for a release.
+
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: Build a release candidate for this version (for example 1.0.0). Run from main.
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ inputs.release_version || 'build' }}
   cancel-in-progress: true
 
 jobs:
@@ -22,7 +34,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-      - run: pip install "aiohttp>=3.10,<4" "yarl>=1.10" "pytest>=8" pyflakes
+      # The same versions the image runs, from its lock file.
+      - run: pip install -r docker/locks/worker.txt "pytest>=8" pyflakes
       - run: python -m pyflakes src docker tests
       - run: python -m pytest -q
 
@@ -36,9 +49,10 @@ jobs:
         backend: [comfyui, hartsyinference]
     env:
       LOCAL_TAG: swarmui-worker-base:ci-${{ matrix.backend }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
       # Pushes need Docker Hub credentials; forks and repos without them still build and test.
       # Publishing is opt-in: set the PUBLISH_IMAGES repo variable to 'true' once the Docker Hub secrets can push to kalebbroo/.
-      CAN_PUSH: ${{ vars.PUBLISH_IMAGES == 'true' && secrets.DOCKERHUB_TOKEN != '' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      CAN_PUSH: ${{ vars.PUBLISH_IMAGES == 'true' && secrets.DOCKERHUB_TOKEN != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
       # The ComfyUI image is large (CUDA runtime plus torch); a hosted runner starts with ~14 GB free.
       - name: Free runner disk space
@@ -54,12 +68,25 @@ jobs:
       - name: Version
         id: version
         run: |
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          # The newest HartsyInference extension commit and published engine, as cache keys for the build.
+          if [ -n "$RELEASE_VERSION" ]; then
+            if ! [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::A release version is three numbers, like 1.0.0 (got '$RELEASE_VERSION')."
+              exit 1
+            fi
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::Release candidates are built from main, so the release tag can point at the same commit."
+              exit 1
+            fi
+            echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          fi
+          # The newest HartsyInference extension commit and published engine. The build is pinned to exactly these.
           echo "hartsy_ref=$(git ls-remote https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
           echo "hartsy_engine=$(curl -fsS https://api.nuget.org/v3-flatcontainer/hartsyinference/index.json | python3 -c 'import sys, json; print(json.load(sys.stdin)["versions"][-1])')" >> "$GITHUB_OUTPUT"
 
       - name: Build
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -74,7 +101,44 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.backend }}
           cache-to: type=gha,mode=min,scope=${{ matrix.backend }}
 
+      # The image must hold exactly the Python packages its lock files name.
+      - name: Lock files
+        run: |
+          specs=(worker=/opt/worker/venv/bin/python:docker/locks/worker.txt)
+          if [ "${{ matrix.backend }}" = comfyui ]; then
+            specs+=(comfyui=/opt/swarmui/dlbackend/ComfyUI/venv/bin/python:docker/locks/comfyui.txt)
+          fi
+          bash tests/smoke/check_locks.sh "$LOCAL_TAG" "${specs[@]}"
+
+      - name: Build manifest
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          docker run --rm --entrypoint cat "$LOCAL_TAG" /opt/worker/build-manifest.json > build-manifest.json
+          python3 - << 'EOF'
+          import json
+          manifest = json.load(open("build-manifest.json"))
+          assert manifest["provider"] == "base" and manifest["facts"]["backend"] == "${{ matrix.backend }}", manifest["facts"]
+          assert manifest["swarmui_commit"] and manifest["python"].startswith("3.12."), (manifest["swarmui_commit"], manifest["python"])
+          if "${{ matrix.backend }}" == "comfyui":
+              assert manifest["comfyui_commit"] and manifest["torch"], "ComfyUI commit and torch version must be recorded"
+          else:
+              assert manifest["engines"] == ["${{ steps.version.outputs.hartsy_engine }}"], manifest["engines"]
+          print(json.dumps({k: manifest[k] for k in ("facts", "layers", "python", "torch", "swarmui_commit", "comfyui_commit", "engines", "extensions", "os_packages")}, indent=2))
+          EOF
+
+      - name: Upload lock files and manifest
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: locks-${{ matrix.backend }}
+          path: |
+            locks-out/
+            build-manifest.json
+          if-no-files-found: ignore
+
+      # Runs even when the lock check failed, so one CI round reports both.
       - name: Smoke test (CPU)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/smoke.sh "$LOCAL_TAG" "${{ matrix.backend }}"
 
       - name: Upload smoke logs
@@ -82,7 +146,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: smoke-${{ matrix.backend }}
-          path: smoke-container.log
+          path: smoke-*.log
           if-no-files-found: ignore
 
       - name: Vulnerability scan
@@ -96,6 +160,7 @@ jobs:
           # The ComfyUI image carries multi-GB CUDA libraries; the default 5m deadline expires mid-analysis.
           timeout: 30m
 
+      # No version tags here: see the Release workflow.
       - name: Image tags
         id: meta
         if: env.CAN_PUSH == 'true'
@@ -106,10 +171,9 @@ jobs:
             latest=false
             suffix=-${{ matrix.backend }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=ref,event=pr
-            type=edge,branch=main
+            type=edge,branch=main,enable=${{ github.event_name == 'push' }}
+            type=raw,value=rc-${{ steps.version.outputs.version }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Log in to Docker Hub
         if: env.CAN_PUSH == 'true'
@@ -118,7 +182,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Pushes the exact image the smoke test and scan just passed, rather than rebuilding it.
+      # Pushes the exact image the lock check, smoke test and scan just passed, rather than rebuilding it.
       - name: Push
         if: env.CAN_PUSH == 'true'
         env:
@@ -127,4 +191,5 @@ jobs:
           for tag in $TAGS; do
             docker tag "$LOCAL_TAG" "$tag"
             docker push "$tag"
+            echo "Pushed \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
           done

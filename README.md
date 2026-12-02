@@ -14,11 +14,15 @@ The workers are designed for the [Cloud Backends](https://github.com/HartsyAI/Sw
 
 - **Runs SwarmUI on loopback only.** SwarmUI trusts every local caller as its admin, so it never listens on a public interface.
 - **Puts an authenticated gateway in front of it.** Port `7801` is the only public port. Every HTTP and WebSocket request must carry `Authorization: Bearer <token>` (or the cookie from the optional one-time browser login). Requests without it get `401`. Between serverless leases no token is valid at all, and rotating the token cuts off every open connection.
-- **Releases itself when idle.** The supervisor watches SwarmUI's own activity counters (`/API/GetGlobalStatus`). It releases a lease once no generation has run for the idle window, so provider billing stops.
+- **Releases a lease when idle.** Behind a provider adapter, the supervisor watches SwarmUI's own activity counters (`/API/GetGlobalStatus`) and releases the lease once no generation has run for the idle window, so provider billing stops. Standalone mode has no lease: a pod or instance runs until whoever started it stops it.
 - **Starts clean for every lease.** A new lease gets a new token. Ending a lease closes every open connection, interrupts anything still generating, and wipes outputs, so the next holder of a warm worker cannot reach the previous one's session or images.
 - **Fails safe.** If SwarmUI stops answering for five minutes (or the idle window, if longer), the lease ends. If SwarmUI exits, the worker process exits too, so the provider replaces it.
 - **Keeps shared model storage safe.** When models live on a volume shared by several workers, each worker reads them through a private tree of symlinks, so SwarmUI's per-folder metadata databases are never written to shared storage.
-- **Starts fast.** SwarmUI, the backend, and every Python dependency the backend installs on first run are baked in. SwarmUI and ComfyUI are pinned to commits; HartsyInference uses the newest published engine at build time. Auto-update is off. A cold worker downloads nothing.
+- **Says what it can do.** A worker is ready when its backends are running, not just when SwarmUI answers. It keeps the state of its backends (running, still loading, or errored with SwarmUI's last error lines) and of its models (no model root, an empty one, how many model files, or a root it could not use), for a provider adapter to pass on. A backend that cannot use the GPU is errored: HartsyInference is set to CUDA only, so it never quietly runs on the CPU.
+- **Starts fast, with no network.** SwarmUI, the backend, and every Python dependency the backend installs on first run are baked in. Auto-update and SwarmUI's update check are off. CI starts every image with networking disabled and requires its backends to come up.
+- **Is built from pinned inputs.** Both base images by digest, SwarmUI and ComfyUI by commit, both Python environments by lock file, and the HartsyInference engine by exact version. Each image carries a [build manifest](#build-manifest) saying what it was built from.
+
+With the private model tree (the default), files SwarmUI downloads at run time, such as a model's companion files, are written to that tree and not to the volume. They are gone when the worker stops, so put everything a model needs on the volume.
 
 ## Tags
 
@@ -26,9 +30,10 @@ Images are published to Docker Hub as `kalebbroo/swarmui-worker-base:<version>-<
 
 - `<backend>` is `comfyui` (the full ComfyUI backend) or `hartsyinference` (Hartsy's pure C# backend: a smaller image with a faster cold start).
 - Host drivers: `comfyui` needs NVIDIA driver 570 or newer (CUDA 12.8). `hartsyinference` needs driver 580 or newer (CUDA 13): its GPU kernels ship as PTX ISA 9.0, which the host driver compiles.
-- `<version>` is a release such as `1.0.0`, or `1.0` for the newest `1.0.x`. `edge-<backend>` tracks `main` and is not for production.
+- `<version>` is a release such as `1.0.0`, or `1.0` for the newest `1.0.x`.
+- `edge-<backend>` tracks `main`, `pr-<number>-<backend>` is a pull request's build, and `rc-<version>-<backend>` is a release candidate. None of these is for production: they move.
 
-Always pin a release version in production.
+Always pin a release version in production. A release is never rebuilt or replaced: it is the release candidate that was tested, given its release tags (see [Releasing](#releasing)).
 
 ## Running it
 
@@ -66,17 +71,17 @@ The worker keeps this value out of its logs, and out of the environment of Swarm
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SWARMUI_MODEL_ROOT` | the image's `Models` folder | Where the models are, e.g. a mounted volume. |
+| `SWARMUI_MODEL_ROOT` | the image's `Models` folder | Where the models are, e.g. a mounted volume. SwarmUI reads one model root: models baked into the image are not visible while this points elsewhere, and the worker logs how many it hid. A folder that cannot be used is logged and reported, and the worker starts on the image's own models. |
 | `SWARMUI_SHADOW_MODELS` | `true` | Read models through a private symlink tree (see above). |
 | `SWARMUI_SHADOW_ROOT` | `/tmp/swarmui-models` | Where that tree is built. It is wiped on start, so it must not overlap the model root. |
-| `SWARMUI_IDLE_SECONDS` | `120` | Release a lease after this long with no generation activity. |
-| `SWARMUI_STARTUP_GRACE_SECONDS` | `600` | How long a new lease may wait for its first generation. |
-| `SWARMUI_MAX_LEASE_SECONDS` | `3600` | Longest lease (0 means no limit). Never interrupts a running generation; set the provider's execution timeout above it. |
+| `SWARMUI_IDLE_SECONDS` | `120` | Release a lease after this long with no generation activity. Leases only: it does nothing in standalone mode. |
+| `SWARMUI_STARTUP_GRACE_SECONDS` | `600` | How long a new lease may wait for its first generation. Leases only. |
+| `SWARMUI_MAX_LEASE_SECONDS` | `3600` | Longest lease (0 means no limit). Never interrupts a running generation; set the provider's execution timeout above it. Leases only. |
 | `SWARMUI_PUBLIC_HOST` | `0.0.0.0` | Interface the gateway binds to. |
 | `SWARMUI_INTERNAL_PORT` | `7810` | SwarmUI's loopback port. |
 | `SWARMUI_TLS_CERT` / `SWARMUI_TLS_KEY` | *(none)* | PEM certificate and key, to serve the gateway over HTTPS (e.g. Vast.ai's `/etc/instance.crt`). Set both or neither. |
 | `SWARMUI_WORKER_ALLOW_URL_LOGIN` | `false` | Allow a browser to log in once with `?worker_token=...`, which sets an HttpOnly cookie. Off by default, because tokens in URLs can end up in logs and browser history. |
-| `SWARMUI_BOOT_TIMEOUT` | `900` | Longest SwarmUI may take to start. |
+| `SWARMUI_BOOT_TIMEOUT` | `900` | Longest SwarmUI may take to answer, and longest the worker then waits for its backends. Backends still loading after that are reported as loading, and the worker carries on. |
 | `SWARMUI_POLL_INTERVAL` | `5` | Seconds between activity checks. |
 | `SWARMUI_DIR` | `/opt/swarmui` | The SwarmUI install. Outputs under its `Output` folder are wiped between leases. |
 | `SWARMUI_LOG_JSON` / `SWARMUI_LOG_LEVEL` | `true` / `INFO` | JSON log lines for collectors, and the log level. Tokens are always redacted. |
@@ -88,17 +93,47 @@ docker build --build-arg BACKEND=comfyui -t swarmui-worker-base:local-comfyui .
 docker build --build-arg BACKEND=hartsyinference -t swarmui-worker-base:local-hartsyinference .
 ```
 
-A repeat `hartsyinference` build can reuse Docker's cached SwarmUI stage, and with it an older engine. To get the newest, pass `--no-cache-filter swarm-build`, or pin both `--build-arg HARTSYINFERENCE_REF=<commit>` and `--build-arg HARTSYINFERENCE_ENGINE=<version>` (CI does the latter).
+With the defaults, a `hartsyinference` build takes the newest extension commit and engine, and a repeat build can reuse Docker's cached SwarmUI stage with an older one. To choose, pass both `--build-arg HARTSYINFERENCE_REF=<commit>` and `--build-arg HARTSYINFERENCE_ENGINE=<version>`: the build is then pinned to exactly those, and fails if it got another engine. CI always passes both.
 
 | Build argument | Default | Meaning |
 |---|---|---|
 | `BACKEND` | `comfyui` | `comfyui` or `hartsyinference`. |
+| `CUDA_IMAGE`, `DOTNET_SDK_IMAGE` | pinned by digest | The runtime and build base images. Change tag and digest together. |
 | `SWARMUI_REF` | pinned commit | SwarmUI commit to build. |
-| `COMFYUI_REF` | pinned commit | ComfyUI commit (`comfyui` only). |
-| `HARTSYINFERENCE_REF` | `main` | HartsyInference extension commit or branch (`hartsyinference` only). Its `main` always uses the newest published engine; the version an image got is in `/opt/swarmui/src/bin/hartsyinference-engine-version`. |
-| `TORCH_INDEX_URL` | CUDA 12.8 wheels | PyTorch wheel index (`comfyui` only). CUDA 12.8 needs host driver 570 or newer. |
+| `COMFYUI_REF` | pinned commit | ComfyUI commit (`comfyui` only). SwarmUI pins no ComfyUI commit itself, so this is the last ComfyUI release from before `SWARMUI_REF`. Move the two together. |
+| `HARTSYINFERENCE_REF` | `main` | HartsyInference extension commit or branch (`hartsyinference` only). |
+| `HARTSYINFERENCE_ENGINE` | `latest` | HartsyInference engine version to pin the build to, or `latest` to take the newest. |
+| `TORCH_INDEX_URL` | CUDA 12.8 wheels | PyTorch wheel index (`comfyui` only). |
+| `TORCH_VERSION`, `TORCHVISION_VERSION` | pinned | The torch pair from that index (`comfyui` only). They must match each other. |
+| `PIP_VERSION` | pinned | pip in both Python environments. |
 
-The build boots SwarmUI once, on CPU, so SwarmUI installs its backend's dependencies itself. It fails the build if the backend doesn't reach `running`, or if SwarmUI tries to rebuild an extension (the runtime image has no .NET SDK).
+**Why CUDA 12.8 wheels.** SwarmUI's own installer uses the newest CUDA wheels (13.0 today), which need host driver 580 or newer. Many rented GPUs still run a 570-series driver, and the 12.8 wheels run on those and on everything newer. The cost is that the newest torch is not always published for 12.8. Move to newer wheels only when a model needs a torch that 12.8 does not have, and raise the driver numbers in the guides when you do.
+
+### What the build checks
+
+The build boots SwarmUI once, on CPU, so SwarmUI installs its backend's dependencies itself, held to the lock file. The build fails if:
+
+- any backend does not reach `running`;
+- SwarmUI tries to rebuild an extension (the runtime image has no .NET SDK), or an extension fails to load, or one that was expected did not load from its prebuilt DLL;
+- a configured backend's type is not registered, or a ComfyUI custom node fails to import.
+
+SwarmUI itself only logs these and carries on, which is why the build has to look.
+
+### Lock files
+
+`docker/locks/worker.txt` and `docker/locks/comfyui.txt` list every Python package in the two environments at an exact version. The image is built to them, and CI fails when `pip freeze --all` in the built image says anything else.
+
+To change a package, or after moving `SWARMUI_REF`, `COMFYUI_REF` or the torch pair: push the change, let CI fail on the lock check, download the `locks-<backend>` artifact of that run, and replace the lines of the lock file with the artifact's `locks-out/<name>.txt`. Read the difference before committing it: it is the full list of what changed in the image.
+
+### Build manifest
+
+Every image holds `/opt/worker/build-manifest.json`, written at the end of the build from what is really in the image:
+
+```bash
+docker run --rm --entrypoint cat kalebbroo/swarmui-worker-base:1.0.0-comfyui /opt/worker/build-manifest.json
+```
+
+It records the base image digests, the SwarmUI and ComfyUI commits, Python and torch, each extension's commit and engine version, both Python environments in full, and the OS packages. OS packages are the one input that is not pinned (they come from Ubuntu's and Microsoft's repositories at build time), so the manifest is where their versions are found. An image built on top of this one adds its own layer to the manifest with `write_manifest.py` (see below).
 
 ## Building a provider image
 
@@ -109,16 +144,38 @@ from swarmui_worker.config import WorkerConfig
 from swarmui_worker.supervisor import BackgroundSupervisor
 
 supervisor = BackgroundSupervisor(WorkerConfig.from_env())
-supervisor.start()                              # blocking: SwarmUI up, gateway listening
+supervisor.start()                              # blocking: gateway listening, SwarmUI up, backends settled
 
 async def serve_one_lease():
+    backends = await supervisor.check_backends()  # "running", "loading", "errored", "none" or "unknown"
+    # ... if backends.status == "errored", refuse the lease with backends.error instead ...
     lease = await supervisor.begin_lease()      # fresh token for this lease
-    # ... hand lease.token and the public URL to the client via the provider's channel ...
+    # ... hand lease.token, the public URL and supervisor.state_report() to the client via the provider's channel ...
     reason = await supervisor.wait_for_release()  # returns once idle / never used / capped
     await supervisor.end_lease()                # revoke token, drop connections, wipe outputs
 ```
 
+`state_report()` is the same object for every provider, so a client reads one shape:
+
+```json
+{
+  "models": {"status": "ready", "root": "/runpod-volume/Models", "files": 42, "hidden_baked_files": 0, "detail": ""},
+  "backends": {"status": "running", "backends": [{"id": "0", "type": "comfyui_selfstart", "status": "running"}], "error": ""}
+}
+```
+
+`models.status` is `ready`, `empty` (the model root holds no model files), `no_model_root` (none was set and the image holds none), or `failed` (the model root could not be used; `detail` says why). `start()` does not raise for a failed backend or model root. A worker that never starts is replaced in a loop and never answers a lease, so the reason would reach nobody.
+
 A shell entrypoint reads the volume path with `python -m swarmui_worker.startup volume_path`, which prints nothing when it is not set and fails on an invalid config.
+
+End the provider image's build by adding its layer to the build manifest, and set its own labels:
+
+```dockerfile
+LABEL ai.hartsy.swarmui.provider="myprovider" ai.hartsy.swarmui.user="swarm"
+RUN /opt/worker/venv/bin/python /build/write_manifest.py --provider myprovider --version "$VERSION" --revision "$REVISION"
+```
+
+`ai.hartsy.swarmui.user` is the user the image ends as, which a custom image built on top has to restore.
 
 The supervisor runs on its own thread and event loop, so it keeps serving between the provider SDK's jobs, whatever event loop that SDK uses. Keep `/usr/bin/tini --` at the front of the provider image's `ENTRYPOINT`, so signals reach the worker and orphaned backend processes are reaped.
 
@@ -127,10 +184,22 @@ Baking models into an image (for providers with no volume, such as Vast.ai Serve
 ## Development
 
 ```bash
-pip install "aiohttp>=3.10,<4" "yarl>=1.10" "pytest>=8"
+pip install -r docker/locks/worker.txt "pytest>=8"
 python -m pytest
 bash tests/smoke/smoke.sh <image> <backend>   # CPU smoke test against a built image
 ```
+
+The smoke test starts the image twice: once as shipped with a model folder mounted, and once with no network and its backends on CPU. It has no GPU, so it never generates an image; that is tested on rented GPUs before a release.
+
+## Releasing
+
+A release is a tested image given its release tags. Nothing is built for it.
+
+1. From `main`, run the **CI** workflow by hand with the release version, for example `1.0.0`. It builds, tests and pushes `rc-1.0.0-<backend>`.
+2. Test those images on real GPUs.
+3. Tag the commit they were built from `v1.0.0` and push the tag. The **Release** workflow copies each candidate, by digest, to `1.0.0-<backend>` and `1.0-<backend>`.
+
+The Release workflow stops if there is no candidate, if the candidate was built from a different commit than the tag, or if the release tag already exists. The CI workflow cannot publish a release tag at all.
 
 ## License
 
