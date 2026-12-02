@@ -15,7 +15,9 @@ Lease lifecycle, per provider job/session:
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
+import dataclasses
 import logging
 import math
 import os
@@ -23,15 +25,78 @@ import shutil
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from .config import WorkerConfig, generate_token
 from .gateway import Gateway
 from .idle import REASON_EXITED, REASON_UNRESPONSIVE, IdleMonitor, is_busy
-from .models import build_shadow_tree
-from .swarm import SwarmApi, SwarmProcess, write_settings
+from .models import MODELS_NONE, ModelState, prepare_model_root
+from .swarm import SwarmApi, SwarmProcess, swarm_log, write_settings
 
 log = logging.getLogger("swarmui_worker.supervisor")
+
+BACKENDS_RUNNING = "running"
+"""Every enabled backend is running: the worker can generate."""
+BACKENDS_LOADING = "loading"
+"""At least one enabled backend has not finished starting."""
+BACKENDS_ERRORED = "errored"
+"""At least one enabled backend failed to start, for example on a GPU driver it cannot use."""
+BACKENDS_NONE = "none"
+"""SwarmUI has no enabled backend."""
+BACKENDS_UNKNOWN = "unknown"
+"""SwarmUI did not answer the question."""
+
+
+@dataclass(frozen=True)
+class BackendState:
+    """Whether this worker's SwarmUI backends can generate, for logs and for the lease's first output.
+
+    SwarmUI answering its API says nothing about its backends: one can sit errored (a GPU driver it
+    cannot use) while the API looks healthy, and such a worker must not be handed out as ready.
+    """
+
+    status: str
+    """One of the BACKENDS_* values."""
+    backends: tuple[dict[str, str], ...] = ()
+    """Each enabled backend's id, type and status."""
+    error: str = ""
+    """SwarmUI's most recent error lines when a backend is errored. SwarmUI's API carries no error text."""
+
+    def to_json(self) -> dict[str, Any]:
+        """The state as a JSON-ready object. Provider adapters send exactly this, so the field names are a contract."""
+        return {"status": self.status, "backends": [dict(b) for b in self.backends], "error": self.error}
+
+
+def summarize_backends(data: Mapping[str, Any]) -> BackendState:
+    """Reads a SwarmUI ListBackends reply into a state. Disabled backends are left out."""
+    if "error" in data:
+        return BackendState(BACKENDS_UNKNOWN, error=str(data.get("error")))
+    backends = tuple({"id": str(b.get("id", key)), "type": str(b.get("type", "")), "status": str(b.get("status", "")).lower()}
+                     for key, b in data.items() if isinstance(b, dict) and b.get("enabled", True)
+                     and str(b.get("status", "")).lower() != "disabled")
+    if not backends:
+        return BackendState(BACKENDS_NONE)
+    statuses = {b["status"] for b in backends}
+    if "errored" in statuses:
+        return BackendState(BACKENDS_ERRORED, backends)
+    return BackendState(BACKENDS_RUNNING if statuses == {"running"} else BACKENDS_LOADING, backends)
+
+
+class RecentErrors(logging.Handler):
+    """Keeps SwarmUI's latest error lines, as the only readable reason an errored backend leaves behind."""
+
+    def __init__(self, keep: int = 20) -> None:
+        super().__init__()
+        self._lines: collections.deque[str] = collections.deque(maxlen=keep)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        line = record.getMessage()
+        if "[Error]" in line:
+            self._lines.append(line.split("[Error]", 1)[1].strip())
+
+    def text(self, last: int = 3, limit: int = 600) -> str:
+        """The newest lines, oldest first, cut to a size that fits a lease reply."""
+        return " | ".join(list(self._lines)[-last:])[-limit:]
 
 
 @dataclass(frozen=True)
@@ -56,22 +121,79 @@ class Supervisor:
         self._lease_active = False
         self._stopping = False
         self._retired = False
+        self._model_state = ModelState(MODELS_NONE, "", 0)
+        self._backend_state = BackendState(BACKENDS_UNKNOWN)
+        self._errors = RecentErrors()
 
     async def start(self) -> None:
-        """Prepares models and settings, then starts the gateway and SwarmUI, and waits for SwarmUI."""
-        model_root = self.config.model_root
-        if model_root and self.config.shadow_models:
-            await asyncio.to_thread(build_shadow_tree, model_root, self.config.shadow_root)
-            model_root = self.config.shadow_root
+        """Prepares models and settings, starts the gateway and SwarmUI, and waits for SwarmUI and then its backends.
+
+        Returns once the backends are running, one has failed, or the boot timeout has passed. A failed
+        backend does not raise: the worker stays up so a lease can report why, where a crash loop would
+        never answer a lease at all.
+        """
+        deadline = time.monotonic() + self.config.boot_timeout
+        model_root, self._model_state = await asyncio.to_thread(
+            prepare_model_root, self.config.model_root, self.config.shadow_models, self.config.shadow_root,
+            os.path.join(self.config.swarm_dir, "Models"))
         write_settings(self.config.swarm_dir, model_root)
         if self.config.token:
             await self.gateway.set_token(self.config.token)
         await self.gateway.start(self.config.public_host, self.config.public_port,
                                  self.config.tls_cert, self.config.tls_key)
+        swarm_log.addHandler(self._errors)
         await self.process.start()
         await self.process.wait_until_up(self.api, self.config.boot_timeout)
         self.gateway.set_upstream_ready(True)
-        log.info("SwarmUI is up; worker ready")
+        log.info("SwarmUI is up; waiting for its backends")
+        await self._wait_for_backends(deadline)
+
+    async def check_backends(self) -> BackendState:
+        """Asks SwarmUI how its backends are doing, and remembers the answer."""
+        try:
+            state = summarize_backends(await self.api.call("ListBackends", {"nonreal": False, "full_data": False}))
+        except Exception as ex:
+            state = BackendState(BACKENDS_UNKNOWN, error=str(ex))
+        if state.status == BACKENDS_ERRORED:
+            state = dataclasses.replace(state, error=self._errors.text())
+        self._backend_state = state
+        return state
+
+    async def _wait_for_backends(self, deadline: float) -> None:
+        errored_checks = 0
+        while True:
+            state = await self.check_backends()
+            if state.status == BACKENDS_RUNNING:
+                log.info("Backends running; worker ready")
+                return
+            if state.status == BACKENDS_NONE:
+                log.error("SwarmUI has no enabled backend; this worker cannot generate")
+                return
+            # A backend can report errored for a moment while it restarts, so it must hold for two checks.
+            errored_checks = errored_checks + 1 if state.status == BACKENDS_ERRORED else 0
+            if errored_checks >= 2:
+                log.error("A backend failed to start; this worker cannot generate: %s", state.error or state.backends)
+                return
+            if not self.process.running:
+                return
+            if time.monotonic() >= deadline:
+                log.warning("Backends are still %s after %.0fs; carrying on", state.status, self.config.boot_timeout)
+                return
+            await asyncio.sleep(self.config.poll_interval)
+
+    @property
+    def model_state(self) -> ModelState:
+        """Where the models come from and how many the worker can see, as found at start."""
+        return self._model_state
+
+    @property
+    def backend_state(self) -> BackendState:
+        """The backends' state as of the last `check_backends()`."""
+        return self._backend_state
+
+    def state_report(self) -> dict[str, Any]:
+        """Model and backend state as one JSON-ready object, the same for every provider's lease reply."""
+        return {"models": self._model_state.to_json(), "backends": self._backend_state.to_json()}
 
     async def begin_lease(self) -> LeaseInfo:
         """Opens a lease and returns its token."""
@@ -186,6 +308,7 @@ class Supervisor:
     async def stop(self) -> None:
         """Stops the gateway and SwarmUI."""
         self._stopping = True
+        swarm_log.removeHandler(self._errors)
         await self.gateway.stop()
         await self.process.stop()
         await self.api.close()
@@ -225,6 +348,16 @@ class BackgroundSupervisor:
 
     async def begin_lease(self) -> LeaseInfo:
         return await self._await(self._supervisor.begin_lease())
+
+    async def check_backends(self) -> BackendState:
+        return await self._await(self._supervisor.check_backends())
+
+    @property
+    def model_state(self) -> ModelState:
+        return self._supervisor.model_state
+
+    def state_report(self) -> dict[str, Any]:
+        return self._supervisor.state_report()
 
     def lease_limits(self, *args, **kwargs) -> tuple[float, float, float]:
         return self._supervisor.lease_limits(*args, **kwargs)

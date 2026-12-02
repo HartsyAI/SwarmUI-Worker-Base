@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
 from swarmui_worker.config import WorkerConfig
 from swarmui_worker.idle import REASON_EXITED, REASON_IDLE, REASON_UNRESPONSIVE
 from swarmui_worker.models import build_shadow_tree
-from swarmui_worker.supervisor import Supervisor
+from swarmui_worker.supervisor import (BACKENDS_ERRORED, BACKENDS_LOADING, BACKENDS_NONE, BACKENDS_RUNNING,
+                                       BACKENDS_UNKNOWN, Supervisor)
 
 
 class FakeProcess:
@@ -18,10 +20,11 @@ class FakeProcess:
 
 
 class FakeApi:
-    def __init__(self, responses, interrupt=None):
+    def __init__(self, responses, interrupt=None, backends=None):
         self.responses = list(responses)
         self.calls: list[str] = []
         self.interrupt = interrupt or {"success": True}
+        self.backends = list(backends or [])
 
     async def call(self, route, body=None):
         self.calls.append(route)
@@ -29,6 +32,11 @@ class FakeApi:
             if isinstance(self.interrupt, Exception):
                 raise self.interrupt
             return self.interrupt
+        if route == "ListBackends":
+            item = self.backends.pop(0) if len(self.backends) > 1 else self.backends[0]
+            if isinstance(item, Exception):
+                raise item
+            return item
         if route != "GetGlobalStatus":
             return {"success": True}
         item = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
@@ -139,3 +147,55 @@ def test_unconfirmed_interrupt_retires_the_worker(tmp_path, interrupt):
             await sup.begin_lease()
         await asyncio.wait_for(sup.watch_process(), 2)
     asyncio.run(body())
+
+
+def backends(status_name: str) -> dict:
+    return {"0": {"id": 0, "type": "hartsyinference", "status": status_name, "enabled": True}}
+
+
+def wait_for_backends(sup: Supervisor, deadline: float = 10 ** 9) -> None:
+    asyncio.run(sup._wait_for_backends(deadline))
+
+
+def test_start_waits_until_the_backends_run(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=1.0)
+    api = FakeApi([IDLE], backends=[backends("waiting"), backends("loading"), backends("running")])
+    sup = make_supervisor(tmp_path, api)
+    wait_for_backends(sup)
+    assert api.calls == ["ListBackends"] * 3
+    assert sup.backend_state.status == BACKENDS_RUNNING
+    assert sup.state_report()["backends"]["backends"] == [{"id": "0", "type": "hartsyinference", "status": "running"}]
+
+
+def test_a_backend_that_stays_errored_is_reported_with_swarmuis_error(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=1.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("errored")]))
+    sup._errors.emit(logging.LogRecord("swarmui", logging.INFO, "", 0, "%s",
+                                       ("12:00:00.000 [Error] CUDA driver 550 is older than the required 580",), None))
+    wait_for_backends(sup)
+    assert sup.backend_state.status == BACKENDS_ERRORED
+    assert sup.backend_state.error == "CUDA driver 550 is older than the required 580"
+
+
+def test_a_backend_errored_for_one_check_is_given_a_second(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=1.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("errored"), backends("loading"), backends("running")]))
+    wait_for_backends(sup)
+    assert sup.backend_state.status == BACKENDS_RUNNING
+
+
+def test_backends_still_loading_at_the_deadline_do_not_block_the_worker(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=100.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("loading")]))
+    wait_for_backends(sup, deadline=250.0)
+    assert sup.backend_state.status == BACKENDS_LOADING
+
+
+def test_no_backend_and_a_silent_api_are_told_apart(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=100.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[{}]))
+    wait_for_backends(sup)
+    assert sup.backend_state.status == BACKENDS_NONE
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[RuntimeError("connection refused")]))
+    wait_for_backends(sup, deadline=250.0)
+    assert sup.backend_state.status == BACKENDS_UNKNOWN and "connection refused" in sup.backend_state.error

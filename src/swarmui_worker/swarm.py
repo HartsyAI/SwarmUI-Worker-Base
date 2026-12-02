@@ -34,11 +34,12 @@ def write_settings(swarm_dir: str, model_root: str) -> None:
 
     Only the keys the worker owns are written. SwarmUI fills every other setting with its defaults on
     load, and rewrites the file itself. `IsInstalled` skips the first-run installer, which would
-    otherwise block the API forever in a headless container.
+    otherwise block the API forever in a headless container. The update check is off because it runs
+    `git fetch` at every start, and a worker's version is fixed by its image.
     """
     data_dir = os.path.join(swarm_dir, "Data")
     os.makedirs(data_dir, exist_ok=True)
-    lines = ["IsInstalled: true", "LaunchMode: none"]
+    lines = ["IsInstalled: true", "LaunchMode: none", "Maintenance:", "\tCheckForUpdates: false"]
     if model_root:
         lines += ["Paths:", f"\tModelRoot: {model_root}"]
     with open(os.path.join(data_dir, "Settings.fds"), "w", encoding="utf-8") as f:

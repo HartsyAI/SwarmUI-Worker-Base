@@ -11,11 +11,66 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from dataclasses import dataclass
+from typing import Any, Iterator
 
 log = logging.getLogger("swarmui_worker.models")
 
 # SwarmUI's own per-folder metadata databases: never linked, each worker builds its own.
 _PRIVATE_SUFFIXES = (".ldb",)
+
+# What counts as a model file when reporting how many models a worker can see.
+_MODEL_SUFFIXES = (".safetensors", ".sft", ".gguf", ".ckpt", ".pt", ".pth", ".bin", ".onnx", ".engine")
+
+MODELS_NONE = "no_model_root"
+"""No model root was configured and the image's own Models folder holds no model files."""
+MODELS_EMPTY = "empty"
+"""A model root was configured, and it holds no model files."""
+MODELS_READY = "ready"
+"""Model files are visible to SwarmUI."""
+MODELS_FAILED = "failed"
+"""The configured model root could not be used; the worker fell back to the image's own Models folder."""
+
+
+@dataclass(frozen=True)
+class ModelState:
+    """Where this worker's models come from and how many it can see, for logs and for the lease's first output."""
+
+    status: str
+    """One of the MODELS_* values."""
+    root: str
+    """The configured model root, or empty for the image's own Models folder."""
+    files: int
+    """Model files SwarmUI can see."""
+    hidden_baked_files: int = 0
+    """Model files baked into the image that are not visible, because a separate model root is in use.
+    SwarmUI reads one model root, so baked and volume models are never merged."""
+    detail: str = ""
+    """Why the model root failed, when it did."""
+
+    def to_json(self) -> dict[str, Any]:
+        """The state as a JSON-ready object. Provider adapters send exactly this, so the field names are a contract."""
+        return {"status": self.status, "root": self.root, "files": self.files,
+                "hidden_baked_files": self.hidden_baked_files, "detail": self.detail}
+
+
+def _walk(root: str) -> Iterator[tuple[str, list[str]]]:
+    """Yields (directory, file names) under `root`. Symlinked directories are followed once; cycles are skipped."""
+    seen_dirs: set[str] = set()
+    for current, dirs, files in os.walk(root, followlinks=True):
+        real_current = os.path.realpath(current)
+        if real_current in seen_dirs:
+            dirs[:] = []
+            continue
+        seen_dirs.add(real_current)
+        yield current, files
+
+
+def count_model_files(root: str) -> int:
+    """How many model files are under `root`. A missing folder counts as none."""
+    if not os.path.isdir(root):
+        return 0
+    return sum(1 for _, files in _walk(root) for name in files if name.lower().endswith(_MODEL_SUFFIXES))
 
 
 def build_shadow_tree(source_root: str, shadow_root: str) -> int:
@@ -35,13 +90,7 @@ def build_shadow_tree(source_root: str, shadow_root: str) -> int:
         shutil.rmtree(shadow_root)
     os.makedirs(shadow_root)
     linked = 0
-    seen_dirs: set[str] = set()
-    for current, dirs, files in os.walk(source_root, followlinks=True):
-        real_current = os.path.realpath(current)
-        if real_current in seen_dirs:
-            dirs[:] = []
-            continue
-        seen_dirs.add(real_current)
+    for current, files in _walk(source_root):
         rel = os.path.relpath(current, source_root)
         target_dir = shadow_root if rel == "." else os.path.join(shadow_root, rel)
         os.makedirs(target_dir, exist_ok=True)
@@ -52,3 +101,39 @@ def build_shadow_tree(source_root: str, shadow_root: str) -> int:
             linked += 1
     log.info("Built private model tree: %d files linked from %s", linked, source_root)
     return linked
+
+
+def prepare_model_root(model_root: str, shadow_models: bool, shadow_root: str, image_models: str) -> tuple[str, ModelState]:
+    """Gets the configured model root ready and reports what the worker can see.
+
+    Returns the path to write as SwarmUI's ModelRoot (empty for the image's own Models folder) and the state.
+    A model root that cannot be used never stops the worker: a worker that fails to start is replaced in a
+    loop and never answers a lease, so nobody learns why. It falls back to the image's own models and says so.
+    """
+    baked = count_model_files(image_models)
+    if not model_root:
+        if baked:
+            log.info("No model root configured; using the image's own Models folder (%d model files)", baked)
+            return "", ModelState(MODELS_READY, "", baked)
+        log.warning("No model root configured and the image holds no models; this worker has nothing to generate with")
+        return "", ModelState(MODELS_NONE, "", 0)
+    try:
+        if not os.path.isdir(model_root):
+            raise FileNotFoundError(f"Model root '{model_root}' does not exist or is not a directory")
+        effective = model_root
+        if shadow_models:
+            build_shadow_tree(model_root, shadow_root)
+            effective = shadow_root
+        files = count_model_files(model_root)
+    except (OSError, ValueError) as ex:
+        log.error("Model root %s cannot be used (%s); falling back to the image's own Models folder", model_root, ex)
+        return "", ModelState(MODELS_FAILED, model_root, baked, detail=str(ex))
+    hidden = baked if os.path.realpath(model_root) != os.path.realpath(image_models) else 0
+    if hidden:
+        log.warning("The image has %d baked model files that are hidden: model root %s is in use, and SwarmUI reads only one",
+                    hidden, model_root)
+    if files:
+        log.info("Model root %s: %d model files", model_root, files)
+        return effective, ModelState(MODELS_READY, model_root, files, hidden)
+    log.warning("Model root %s holds no model files", model_root)
+    return effective, ModelState(MODELS_EMPTY, model_root, 0, hidden)

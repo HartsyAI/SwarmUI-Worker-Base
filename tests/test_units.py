@@ -14,10 +14,13 @@ from swarmui_worker import logs
 from swarmui_worker.config import ConfigError, WorkerConfig
 from swarmui_worker.idle import (REASON_IDLE, REASON_MAX_LIFETIME, REASON_NEVER_USED, IdleMonitor,
                                  is_busy)
-from swarmui_worker.models import build_shadow_tree
+from swarmui_worker.models import (MODELS_EMPTY, MODELS_FAILED, MODELS_NONE, MODELS_READY, build_shadow_tree,
+                                   count_model_files, prepare_model_root)
 from swarmui_worker.startup import TRANSPORT_KEY, StartupConfig
 from swarmui_worker.startup import main as startup_main
-from swarmui_worker.swarm import child_env
+from swarmui_worker.supervisor import (BACKENDS_ERRORED, BACKENDS_LOADING, BACKENDS_NONE, BACKENDS_RUNNING,
+                                       BACKENDS_UNKNOWN, RecentErrors, summarize_backends)
+from swarmui_worker.swarm import child_env, write_settings
 
 
 class Clock:
@@ -289,3 +292,112 @@ def test_lease_limits_honor_client_values_within_bounds():
     assert sup.lease_limits(300, 900, 1800) == (300.0, 900.0, 1800.0)
     # Out-of-range requests are clamped; the cap can only be lowered.
     assert sup.lease_limits(1, 99999, 99999) == (5.0, 3600.0, 3600.0)
+
+
+# ── worker settings ──────────────────────────────────────────────────────────
+
+def test_settings_turn_off_the_update_check_and_set_the_model_root(tmp_path):
+    write_settings(str(tmp_path), "/models")
+    text = (tmp_path / "Data" / "Settings.fds").read_text(encoding="utf-8")
+    assert "IsInstalled: true\n" in text
+    assert "Maintenance:\n\tCheckForUpdates: false\n" in text
+    assert "Paths:\n\tModelRoot: /models\n" in text
+    write_settings(str(tmp_path), "")
+    assert "ModelRoot" not in (tmp_path / "Data" / "Settings.fds").read_text(encoding="utf-8")
+
+
+# ── model state ──────────────────────────────────────────────────────────────
+
+def model_folder(root, *names):
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def test_only_model_files_are_counted(tmp_path):
+    root = model_folder(tmp_path / "m", "Stable-Diffusion/a.safetensors", "Lora/sub/b.GGUF", "Lora/readme.txt",
+                        "Stable-Diffusion/model_metadata.ldb")
+    assert count_model_files(str(root)) == 2
+    assert count_model_files(str(tmp_path / "missing")) == 0
+
+
+def test_no_model_root_uses_the_image_models_or_reports_none(tmp_path):
+    image = model_folder(tmp_path / "image")
+    root, state = prepare_model_root("", True, str(tmp_path / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_NONE and state.files == 0
+    model_folder(image, "diffusion_models/baked.safetensors")
+    root, state = prepare_model_root("", True, str(tmp_path / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_READY and state.files == 1 and state.hidden_baked_files == 0
+
+
+def test_model_root_reports_ready_empty_and_hidden_baked_models(tmp_path):
+    image = model_folder(tmp_path / "image", "diffusion_models/baked.safetensors")
+    volume = model_folder(tmp_path / "volume")
+    root, state = prepare_model_root(str(volume), False, str(tmp_path / "shadow"), str(image))
+    assert root == str(volume) and state.status == MODELS_EMPTY and state.hidden_baked_files == 1
+    model_folder(volume, "Stable-Diffusion/a.safetensors", "Lora/b.safetensors")
+    root, state = prepare_model_root(str(volume), False, str(tmp_path / "shadow"), str(image))
+    assert state.status == MODELS_READY and state.files == 2 and state.hidden_baked_files == 1
+    assert state.to_json() == {"status": "ready", "root": str(volume), "files": 2, "hidden_baked_files": 1, "detail": ""}
+
+
+def test_model_root_given_as_the_image_models_hides_nothing(tmp_path):
+    image = model_folder(tmp_path / "image", "diffusion_models/baked.safetensors")
+    _, state = prepare_model_root(str(image), False, str(tmp_path / "shadow"), str(image))
+    assert state.status == MODELS_READY and state.files == 1 and state.hidden_baked_files == 0
+
+
+def test_shadowed_model_root_is_linked_and_counted(tmp_path):
+    volume = model_folder(tmp_path / "volume", "Stable-Diffusion/a.safetensors")
+    shadow = tmp_path / "shadow"
+    root, state = prepare_model_root(str(volume), True, str(shadow), str(tmp_path / "image"))
+    assert root == str(shadow) and state.status == MODELS_READY and state.files == 1
+    assert (shadow / "Stable-Diffusion" / "a.safetensors").is_symlink()
+
+
+def test_unusable_model_root_falls_back_instead_of_stopping_the_worker(tmp_path):
+    image = model_folder(tmp_path / "image", "diffusion_models/baked.safetensors")
+    root, state = prepare_model_root(str(tmp_path / "missing"), True, str(tmp_path / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_FAILED and state.files == 1 and "does not exist" in state.detail
+    volume = model_folder(tmp_path / "volume", "a.safetensors")
+    # A shadow root inside the model root would be wiped along with the models.
+    root, state = prepare_model_root(str(volume), True, str(volume / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_FAILED and (volume / "a.safetensors").exists()
+
+
+# ── backend state ────────────────────────────────────────────────────────────
+
+def backend(status_name: str, kind: str = "comfyui_selfstart", enabled: bool = True) -> dict:
+    return {"type": kind, "status": status_name, "enabled": enabled, "id": 0}
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ({"0": backend("running")}, BACKENDS_RUNNING),
+    ({"0": backend("running"), "1": backend("loading", "audio-backend")}, BACKENDS_LOADING),
+    ({"0": backend("running"), "1": backend("errored", "audio-backend")}, BACKENDS_ERRORED),
+    ({"0": backend("waiting")}, BACKENDS_LOADING),
+    ({"0": backend("disabled"), "1": backend("running", enabled=False)}, BACKENDS_NONE),
+    ({}, BACKENDS_NONE),
+    ({"error": "nope", "error_id": "x"}, BACKENDS_UNKNOWN),
+])
+def test_backend_replies_are_summarized(reply, expected):
+    assert summarize_backends(reply).status == expected
+
+
+def test_backend_summary_lists_only_enabled_backends():
+    state = summarize_backends({"0": backend("RUNNING"), "1": backend("disabled", "audio-backend")})
+    assert state.to_json() == {"status": "running", "error": "",
+                               "backends": [{"id": "0", "type": "comfyui_selfstart", "status": "running"}]}
+
+
+def test_recent_errors_keeps_only_error_lines_newest_last():
+    errors = RecentErrors(keep=3)
+    for line in ("12:00:00.000 [Init] starting", "12:00:01.000 [Error] one", "12:00:02.000 [Warning] w",
+                 "12:00:03.000 [Error] two", "12:00:04.000 [Error] three", "12:00:05.000 [Error] four"):
+        errors.emit(logging.LogRecord("swarmui", logging.INFO, "", 0, "%s", (line,), None))
+    assert errors.text() == "two | three | four"
+    assert errors.text(last=1) == "four"
+    assert len(errors.text(limit=5)) == 5
