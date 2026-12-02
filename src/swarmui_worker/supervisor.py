@@ -98,6 +98,10 @@ class RecentErrors(logging.Handler):
         if "[Error]" in line:
             self._lines.append(line.split("[Error]", 1)[1].strip())
 
+    def clear(self) -> None:
+        """Forgets the lines kept so far."""
+        self._lines.clear()
+
     def text(self, last: int = 3, limit: int = 600) -> str:
         """The newest lines, oldest first, cut to a size that fits a lease reply. Secrets are redacted, as in the logs."""
         return logs.redact(" | ".join(list(self._lines)[-last:]))[-limit:]
@@ -281,6 +285,8 @@ class Supervisor:
             log.error("Could not interrupt generations at lease end (%s); retiring this worker", ex)
             self._retired = True
         await asyncio.to_thread(self._wipe_outputs)
+        # SwarmUI's error lines can name what the lease generated; the next holder must not be shown them.
+        self._errors.clear()
         self._lease_active = False
         log.info("Lease %d ended", self._lease_number)
 

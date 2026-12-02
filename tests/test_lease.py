@@ -250,3 +250,15 @@ def test_swarmuis_output_reaches_the_error_capture_whatever_the_log_level():
     finally:
         swarm_log.setLevel(previous)
     assert errors.text() == "backend exploded"
+
+
+def test_a_lease_ending_clears_swarmuis_error_lines_so_the_next_holder_never_sees_them(tmp_path):
+    sup = make_supervisor(tmp_path, FakeApi([IDLE]))
+
+    async def body():
+        await sup.begin_lease()
+        sup._errors.feed("12:00:00.000 [Error] generation of 'a private prompt' failed")
+        assert "private prompt" in sup._errors.text()
+        await sup.end_lease()
+    asyncio.run(body())
+    assert sup._errors.text() == ""
