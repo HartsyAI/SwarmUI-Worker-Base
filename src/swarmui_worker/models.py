@@ -12,7 +12,7 @@ import logging
 import os
 import shutil
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 log = logging.getLogger("swarmui_worker.models")
 
@@ -21,6 +21,10 @@ _PRIVATE_SUFFIXES = (".ldb",)
 
 # What counts as a model file when reporting how many models a worker can see.
 _MODEL_SUFFIXES = (".safetensors", ".sft", ".gguf", ".ckpt", ".pt", ".pth", ".bin", ".onnx", ".engine")
+
+# Folders SwarmUI keeps models in. A folder holding one of these is itself a Models folder.
+_MODEL_FOLDERS = ("stable-diffusion", "diffusion_models", "checkpoints", "unet", "lora", "loras", "vae", "text_encoders",
+                  "clip", "clip_vision", "controlnet", "embeddings", "upscale_models")
 
 MODELS_NONE = "no_model_root"
 """No model root was configured and the image's own Models folder holds no model files."""
@@ -137,3 +141,62 @@ def prepare_model_root(model_root: str, shadow_models: bool, shadow_root: str, i
         return effective, ModelState(MODELS_READY, model_root, files, hidden)
     log.warning("Model root %s holds no model files", model_root)
     return effective, ModelState(MODELS_EMPTY, model_root, 0, hidden)
+
+
+def _is_models_folder(path: str) -> bool:
+    """True if `path` is a Models folder itself, by its name or by holding one of SwarmUI's model folders."""
+    if os.path.basename(os.path.normpath(path)).lower() == "models":
+        return True
+    try:
+        return any(entry.is_dir() and entry.name.lower() in _MODEL_FOLDERS for entry in os.scandir(path))
+    except OSError:
+        return False
+
+
+def _layouts(volume: str) -> list[str]:
+    """The Models folders a volume can hold, in order of preference, that exist.
+
+    `SwarmUI/Models` is where version 1 of the RunPod image installed SwarmUI onto the volume, and comes
+    before `Models` so that those volumes keep working unchanged.
+    """
+    candidates = [volume] if os.path.isdir(volume) and _is_models_folder(volume) else []
+    candidates += [os.path.join(volume, "SwarmUI", "Models"), os.path.join(volume, "Models")]
+    found: list[str] = []
+    for candidate in candidates:
+        if os.path.isdir(candidate) and os.path.realpath(candidate) not in {os.path.realpath(c) for c in found}:
+            found.append(candidate)
+    return found
+
+
+def find_model_root(volume_path: str, fallbacks: Sequence[str]) -> tuple[str, list[str]]:
+    """Picks the model root for a provider image's entrypoint, and says how it decided.
+
+    One rule for every provider, so the same volume behaves the same everywhere:
+      - A configured `volume_path` is the only place searched: the path itself if it is a Models folder,
+        then `SwarmUI/Models`, then `Models` under it. If none exists the path itself is returned, so the
+        worker reports it as empty or unusable. It never quietly uses some other path instead.
+      - With no `volume_path`, the provider's usual mount points (`fallbacks`) are searched the same way.
+      - Among the folders found, one that holds model files beats one that holds none.
+    Returns the chosen folder (empty if there is none) and the lines to log. Never used when
+    SWARMUI_MODEL_ROOT is set: that is always taken as given.
+    """
+    notes: list[str] = []
+    if volume_path:
+        found = _layouts(volume_path)
+        if not found:
+            notes.append(f"The configured volume path {volume_path} holds no Models folder "
+                         "(looked for model folders in it, and for SwarmUI/Models and Models under it)")
+            return volume_path, notes
+    else:
+        found = [candidate for volume in fallbacks for candidate in _layouts(volume)]
+        if not found:
+            if fallbacks:
+                notes.append(f"No Models folder found on a volume (looked under {', '.join(fallbacks)})")
+            return "", notes
+    counts = [(candidate, count_model_files(candidate)) for candidate in found]
+    chosen = next((candidate for candidate, files in counts if files), found[0])
+    for candidate, files in counts:
+        notes.append(f"Models folder {candidate}: {files} model files{' (using this one)' if candidate == chosen else ''}")
+    if chosen != found[0]:
+        notes.append(f"{found[0]} comes first but holds no model files, so {chosen} is used")
+    return chosen, notes

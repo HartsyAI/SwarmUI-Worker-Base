@@ -167,7 +167,14 @@ async def serve_one_lease():
 
 `models.status` is `ready`, `empty` (the model root holds no model files), `no_model_root` (none was set and the image holds none), or `failed` (the model root could not be used; `detail` says why). `start()` does not raise for a failed backend or model root. A worker that never starts is replaced in a loop and never answers a lease, so the reason would reach nobody.
 
-A shell entrypoint reads the volume path with `python -m swarmui_worker.startup volume_path`, which prints nothing when it is not set and fails on an invalid config.
+A shell entrypoint finds the models with `python -m swarmui_worker.startup model_root <mount point>...`, which prints the Models folder to export as `SWARMUI_MODEL_ROOT` (nothing when there is none), explains its choice on stderr, and fails on an invalid config. The rule is the same for every provider:
+
+- If `SWARMUI_MODEL_ROOT` is already set, the entrypoint leaves it alone.
+- A `volume_path` in the worker config is the only place searched: the path itself if it is a Models folder, then `SwarmUI/Models` and `Models` under it. If none exists, the path itself is used, so the worker reports it as empty or unusable. It never falls back to some other path.
+- With no `volume_path`, the mount points given on the command line are searched the same way.
+- Among the folders found, one that holds model files beats one that holds none.
+
+`python -m swarmui_worker.startup volume_path` prints just the configured volume path.
 
 End the provider image's build by adding its layer to the build manifest, and set its own labels:
 

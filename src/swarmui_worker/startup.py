@@ -120,15 +120,28 @@ def _string(data: Mapping[str, Any], name: str) -> Optional[str]:
 
 
 def main(args: list[str]) -> int:
-    """Prints one non-secret field for a shell entrypoint. The token cannot be printed."""
-    if args != ["volume_path"]:
-        print("usage: python -m swarmui_worker.startup volume_path", file=sys.stderr)
+    """Answers a shell entrypoint's questions about the startup config. The token cannot be printed.
+
+    `volume_path` prints that field. `model_root [<mount point>...]` prints the Models folder to use
+    (see `models.find_model_root`), taking the mount points to search when no volume path is configured,
+    and writes how it decided to stderr.
+    """
+    if args != ["volume_path"] and args[:1] != ["model_root"]:
+        print("usage: python -m swarmui_worker.startup volume_path | model_root [<mount point>...]", file=sys.stderr)
         return 2
     try:
-        print(StartupConfig.from_env().volume_path or "")
+        volume_path = StartupConfig.from_env().volume_path or ""
     except ConfigError as ex:
         print(f"Invalid configuration: {ex}", file=sys.stderr)
         return 2
+    if args[0] == "volume_path":
+        print(volume_path)
+        return 0
+    from .models import find_model_root
+    root, notes = find_model_root(volume_path, args[1:])
+    for note in notes:
+        print(note, file=sys.stderr)
+    print(root)
     return 0
 
 

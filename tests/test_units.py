@@ -15,7 +15,7 @@ from swarmui_worker.config import ConfigError, WorkerConfig
 from swarmui_worker.idle import (REASON_IDLE, REASON_MAX_LIFETIME, REASON_NEVER_USED, IdleMonitor,
                                  is_busy)
 from swarmui_worker.models import (MODELS_EMPTY, MODELS_FAILED, MODELS_NONE, MODELS_READY, build_shadow_tree,
-                                   count_model_files, prepare_model_root)
+                                   count_model_files, find_model_root, prepare_model_root)
 from swarmui_worker.startup import TRANSPORT_KEY, StartupConfig
 from swarmui_worker.startup import main as startup_main
 from swarmui_worker.supervisor import (BACKENDS_ERRORED, BACKENDS_LOADING, BACKENDS_NONE, BACKENDS_RUNNING,
@@ -384,6 +384,79 @@ def test_unusable_model_root_falls_back_instead_of_stopping_the_worker(tmp_path)
     # A shadow root inside the model root would be wiped along with the models.
     root, state = prepare_model_root(str(volume), True, str(volume / "shadow"), str(image))
     assert root == "" and state.status == MODELS_FAILED and (volume / "a.safetensors").exists()
+
+
+# ── choosing the model root ──────────────────────────────────────────────────
+
+def test_a_configured_volume_path_is_the_only_place_searched(tmp_path):
+    volume = tmp_path / "volume"
+    other = model_folder(tmp_path / "other" / "Models", "Stable-Diffusion/a.safetensors").parent
+    model_folder(volume / "Models")
+    root, notes = find_model_root(str(volume), [str(other)])
+    # The other mount point has models and the configured one has none, and it is still not used.
+    assert root == str(volume / "Models") and "0 model files" in notes[0]
+
+
+def test_a_configured_volume_path_with_no_models_folder_is_returned_to_be_reported(tmp_path):
+    other = model_folder(tmp_path / "other" / "Models", "Stable-Diffusion/a.safetensors").parent
+    (tmp_path / "bare").mkdir()
+    for volume in (tmp_path / "bare", tmp_path / "missing"):
+        root, notes = find_model_root(str(volume), [str(other)])
+        assert root == str(volume) and "holds no Models folder" in notes[0]
+
+
+def test_a_volume_path_that_is_the_models_folder_is_used_as_it_is(tmp_path):
+    named = model_folder(tmp_path / "vol" / "Models", "Lora/a.safetensors")
+    assert find_model_root(str(named), [])[0] == str(named)
+    # Recognised by what it holds, whatever it is called.
+    unnamed = model_folder(tmp_path / "my-stuff", "diffusion_models/a.safetensors")
+    assert find_model_root(str(unnamed), [])[0] == str(unnamed)
+
+
+def test_the_version_1_layout_comes_first_unless_it_is_empty(tmp_path):
+    volume = tmp_path / "volume"
+    old = model_folder(volume / "SwarmUI" / "Models", "Stable-Diffusion/old.safetensors")
+    new = model_folder(volume / "Models", "Stable-Diffusion/new.safetensors")
+    root, notes = find_model_root(str(volume), [])
+    assert root == str(old) and len(notes) == 2 and "(using this one)" in notes[0]
+    (old / "Stable-Diffusion" / "old.safetensors").unlink()
+    root, notes = find_model_root(str(volume), [])
+    assert root == str(new) and "holds no model files" in notes[-1]
+
+
+def test_without_a_volume_path_the_usual_mount_points_are_searched(tmp_path):
+    first = tmp_path / "runpod-volume"
+    second = tmp_path / "workspace"
+    assert find_model_root("", [str(first), str(second)]) == ("", [f"No Models folder found on a volume (looked under {first}, {second})"])
+    assert find_model_root("", []) == ("", [])
+    model_folder(first / "Models")
+    model_folder(second / "Models", "Stable-Diffusion/a.safetensors")
+    # An empty folder on the first mount point loses to one with models on the second.
+    assert find_model_root("", [str(first), str(second)])[0] == str(second / "Models")
+    (second / "Models" / "Stable-Diffusion" / "a.safetensors").unlink()
+    assert find_model_root("", [str(first), str(second)])[0] == str(first / "Models")
+
+
+def test_the_entrypoint_command_prints_the_model_root_and_explains_on_stderr(monkeypatch, capsys):
+    asked = []
+
+    def fake_find(volume_path, fallbacks):
+        asked.append((volume_path, list(fallbacks)))
+        return "/vol/Models", ["Models folder /vol/Models: 1 model files (using this one)"]
+    monkeypatch.setattr("swarmui_worker.models.find_model_root", fake_find)
+    monkeypatch.setenv(TRANSPORT_KEY, json.dumps({"volume_path": "/vol"}))
+    assert startup_main(["model_root", "/runpod-volume", "/workspace"]) == 0
+    out = capsys.readouterr()
+    assert out.out == "/vol/Models\n" and "1 model files" in out.err
+    monkeypatch.setenv(TRANSPORT_KEY, "{}")
+    assert startup_main(["model_root"]) == 0
+    assert asked == [("/vol", ["/runpod-volume", "/workspace"]), ("", [])]
+    monkeypatch.setenv(TRANSPORT_KEY, '{"unknown": 1}')
+    capsys.readouterr()
+    assert startup_main(["model_root"]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "Invalid configuration" in out.err
+    assert startup_main(["nonsense"]) == 2
 
 
 # ── backend state ────────────────────────────────────────────────────────────
