@@ -137,7 +137,7 @@ class Supervisor:
         deadline = time.monotonic() + self.config.boot_timeout
         model_root, self._model_state = await asyncio.to_thread(
             prepare_model_root, self.config.model_root, self.config.shadow_models, self.config.shadow_root,
-            os.path.join(self.config.swarm_dir, "Models"))
+            os.path.join(self.config.swarm_dir, "Models"), self.config.volume_path, self.config.volume_mounts)
         write_settings(self.config.swarm_dir, model_root)
         if self.config.token:
             await self.gateway.set_token(self.config.token)

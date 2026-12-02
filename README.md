@@ -63,7 +63,7 @@ Serverless providers do not use standalone mode. Their images drive leases throu
 |---|---|---|
 | `worker_token` | *(none)* | String, at least 32 characters, printable ASCII without spaces. A fixed token. Required in standalone mode. Serverless adapters leave it out, so each lease gets its own token. |
 | `public_port` | `7801` | Integer. The gateway port, and the only port to expose. |
-| `volume_path` | *(none)* | Absolute path where the provider mounted the volume with the models. Only provider images read it, to find the models; use `SWARMUI_MODEL_ROOT` in standalone mode. |
+| `volume_path` | *(none)* | Absolute path where the provider mounted the volume with the models. The worker looks for the Models folder there (see [Where the models come from](#where-the-models-come-from)). |
 
 The worker keeps this value out of its logs, and out of the environment of SwarmUI and everything SwarmUI starts. SwarmUI runs as the same user as the worker, so code installed into it, such as a custom node, could still look the value up in `/proc`: install only what you trust.
 
@@ -71,7 +71,8 @@ The worker keeps this value out of its logs, and out of the environment of Swarm
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SWARMUI_MODEL_ROOT` | the image's `Models` folder | Where the models are, e.g. a mounted volume. SwarmUI reads one model root: models baked into the image are not visible while this points elsewhere, and the worker logs how many it hid. A folder that cannot be used is logged and reported, and the worker starts on the image's own models. |
+| `SWARMUI_MODEL_ROOT` | found on the volume | The Models folder to use, exactly as given. Set it only to override the search described below. |
+| `SWARMUI_VOLUME_MOUNTS` | *(none)* | Where the provider usually mounts a volume: absolute paths separated by `:`. Searched for a Models folder when the worker config has no `volume_path`. Provider images set it. |
 | `SWARMUI_SHADOW_MODELS` | `true` | Read models through a private symlink tree (see above). |
 | `SWARMUI_SHADOW_ROOT` | `/tmp/swarmui-models` | Where that tree is built. It is wiped on start, so it must not overlap the model root. |
 | `SWARMUI_IDLE_SECONDS` | `120` | Release a lease after this long with no generation activity. Leases only: it does nothing in standalone mode. |
@@ -86,6 +87,22 @@ The worker keeps this value out of its logs, and out of the environment of Swarm
 | `SWARMUI_DIR` | `/opt/swarmui` | The SwarmUI install. Outputs under its `Output` folder are wiped between leases. |
 | `SWARMUI_LOG_JSON` / `SWARMUI_LOG_LEVEL` | `true` / `INFO` | JSON log lines for collectors, and the log level. Tokens are always redacted. |
 | `SWARMUI_SWARM_LOG_LEVEL` | SwarmUI's default | SwarmUI's own log level (`debug`, `info`, `warning`, ...). `debug` shows what its backends do while they start, including ComfyUI's output. |
+
+### Where the models come from
+
+The worker picks its model root when it starts, by one rule for every provider:
+
+1. `SWARMUI_MODEL_ROOT`, if set, is used exactly as given.
+2. Otherwise a `volume_path` in the worker config is the only place searched: the path itself if it is a Models folder (it is named `Models`, or holds one of SwarmUI's model folders such as `Stable-Diffusion`), then `SwarmUI/Models`, then `Models` under it.
+3. With no `volume_path`, each path in `SWARMUI_VOLUME_MOUNTS` is searched for `SwarmUI/Models` and `Models`.
+4. Among the folders found, one that holds model files beats one that holds none. The log says which was chosen and why.
+5. If nothing is found, the image's own `Models` folder is used.
+
+A configured `volume_path` with no Models folder (a new, empty volume, or a path that does not exist) is never swapped for some other path. The worker uses the image's own models, logs the problem, and reports it (`models.status` is `failed`, below).
+
+SwarmUI reads one model root. While a volume is in use, models baked into the image are not visible, and the worker logs and reports how many it hid.
+
+`python -m swarmui_worker.startup model_root` prints the folder the search would pick, and explains on stderr.
 
 ## Building
 
@@ -165,16 +182,13 @@ async def serve_one_lease():
 }
 ```
 
-`models.status` is `ready`, `empty` (the model root holds no model files), `no_model_root` (none was set and the image holds none), or `failed` (the model root could not be used; `detail` says why). `start()` does not raise for a failed backend or model root. A worker that never starts is replaced in a loop and never answers a lease, so the reason would reach nobody.
+`models.status` is `ready`, `empty` (the model root holds no model files), `no_model_root` (there is no volume and the image holds no models), or `failed` (the configured volume or model root could not be used; `detail` says why, the image's own models are in use, and `files` counts those). `start()` does not raise for a failed backend or model root. A worker that never starts is replaced in a loop and never answers a lease, so the reason would reach nobody.
 
-A shell entrypoint finds the models with `python -m swarmui_worker.startup model_root <mount point>...`, which prints the Models folder to export as `SWARMUI_MODEL_ROOT` (nothing when there is none), explains its choice on stderr, and fails on an invalid config. The rule is the same for every provider:
+The worker finds the models itself (see [Where the models come from](#where-the-models-come-from)). A provider image only says where its provider mounts volumes:
 
-- If `SWARMUI_MODEL_ROOT` is already set, the entrypoint leaves it alone.
-- A `volume_path` in the worker config is the only place searched: the path itself if it is a Models folder, then `SwarmUI/Models` and `Models` under it. If none exists, the path itself is used, so the worker reports it as empty or unusable. It never falls back to some other path.
-- With no `volume_path`, the mount points given on the command line are searched the same way.
-- Among the folders found, one that holds model files beats one that holds none.
-
-`python -m swarmui_worker.startup volume_path` prints just the configured volume path.
+```dockerfile
+ENV SWARMUI_VOLUME_MOUNTS=/runpod-volume:/workspace
+```
 
 End the provider image's build by adding its layer to the build manifest, and set its own labels:
 

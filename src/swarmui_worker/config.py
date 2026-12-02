@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Mapping, Optional
 
 from . import logs
-from .startup import TRANSPORT_KEY, ConfigError, StartupConfig
+from .startup import ConfigError, StartupConfig, TRANSPORT_KEY, volume_mounts
 
 __all__ = ["ConfigError", "WorkerConfig", "generate_token"]
 
@@ -84,7 +84,13 @@ class WorkerConfig:
     token: Optional[str] = field(repr=False)
     """Fixed worker token from the startup config, or None to generate one per lease."""
     model_root: str
-    """Where the models live (e.g. a network volume). Empty means the image's own Models folder."""
+    """The Models folder to use, exactly as given (SWARMUI_MODEL_ROOT). Empty means the worker looks for it on
+    the volume, and uses the image's own Models folder if it finds none."""
+    volume_path: str
+    """Where the provider mounted the volume with the models, from the startup config. When set, it is the
+    only place searched for a Models folder."""
+    volume_mounts: tuple[str, ...]
+    """The provider's usual mount points, searched when no volume path is configured."""
     shadow_models: bool
     """Give this worker a private model tree of symlinks, so SwarmUI's per-folder metadata databases
     are never written onto storage shared with other workers."""
@@ -142,6 +148,8 @@ class WorkerConfig:
             public_port=startup.public_port,
             token=startup.worker_token,
             model_root=env.get("SWARMUI_MODEL_ROOT", "").strip(),
+            volume_path=startup.volume_path or "",
+            volume_mounts=volume_mounts(env),
             shadow_models=_get_bool(env, "SWARMUI_SHADOW_MODELS", True),
             shadow_root=env.get("SWARMUI_SHADOW_ROOT", "/tmp/swarmui-models"),
             idle_seconds=_get_float(env, "SWARMUI_IDLE_SECONDS", 120.0, 5.0),

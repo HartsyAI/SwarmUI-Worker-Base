@@ -33,7 +33,8 @@ MODELS_EMPTY = "empty"
 MODELS_READY = "ready"
 """Model files are visible to SwarmUI."""
 MODELS_FAILED = "failed"
-"""The configured model root could not be used; the worker fell back to the image's own Models folder."""
+"""The configured model root or volume could not be used (`detail` says why); the image's own models are in use,
+and `files` counts those."""
 
 
 @dataclass(frozen=True)
@@ -107,19 +108,32 @@ def build_shadow_tree(source_root: str, shadow_root: str) -> int:
     return linked
 
 
-def prepare_model_root(model_root: str, shadow_models: bool, shadow_root: str, image_models: str) -> tuple[str, ModelState]:
-    """Gets the configured model root ready and reports what the worker can see.
+def prepare_model_root(model_root: str, shadow_models: bool, shadow_root: str, image_models: str,
+                       volume_path: str = "", mounts: Sequence[str] = ()) -> tuple[str, ModelState]:
+    """Finds the model root, gets it ready, and reports what the worker can see.
+
+    `model_root` (SWARMUI_MODEL_ROOT) is taken as given. Without it, the volume is searched: `volume_path`
+    from the worker config, or else the provider's usual `mounts` (see `find_model_root`).
 
     Returns the path to write as SwarmUI's ModelRoot (empty for the image's own Models folder) and the state.
-    A model root that cannot be used never stops the worker: a worker that fails to start is replaced in a
-    loop and never answers a lease, so nobody learns why. It falls back to the image's own models and says so.
+    A volume or model root that cannot be used never stops the worker: a worker that fails to start is
+    replaced in a loop and never answers a lease, so nobody learns why. It uses the image's own models, and
+    says so. In particular a configured volume with no Models folder (a new, empty volume, say) leaves an
+    image's baked models in use and visible.
     """
     baked = count_model_files(image_models)
     if not model_root:
+        model_root, notes, problem = find_model_root(volume_path, mounts)
+        for note in notes:
+            log.info("%s", note)
+        if problem:
+            log.warning("%s; using the image's own Models folder (%d model files)", problem, baked)
+            return "", ModelState(MODELS_FAILED, volume_path, baked, detail=problem)
+    if not model_root:
         if baked:
-            log.info("No model root configured; using the image's own Models folder (%d model files)", baked)
+            log.info("No model root; using the image's own Models folder (%d model files)", baked)
             return "", ModelState(MODELS_READY, "", baked)
-        log.warning("No model root configured and the image holds no models; this worker has nothing to generate with")
+        log.warning("No model root, and the image holds no models; this worker has nothing to generate with")
         return "", ModelState(MODELS_NONE, "", 0)
     try:
         if not os.path.isdir(model_root):
@@ -153,13 +167,14 @@ def _is_models_folder(path: str) -> bool:
         return False
 
 
-def _layouts(volume: str) -> list[str]:
+def _layouts(volume: str, may_be_models_itself: bool) -> list[str]:
     """The Models folders a volume can hold, in order of preference, that exist.
 
     `SwarmUI/Models` is where version 1 of the RunPod image installed SwarmUI onto the volume, and comes
-    before `Models` so that those volumes keep working unchanged.
+    before `Models` so that those volumes keep working unchanged. Only a path someone configured may be a
+    Models folder itself: a mount point that merely happens to hold a `checkpoints` folder is not one.
     """
-    candidates = [volume] if os.path.isdir(volume) and _is_models_folder(volume) else []
+    candidates = [volume] if may_be_models_itself and os.path.isdir(volume) and _is_models_folder(volume) else []
     candidates += [os.path.join(volume, "SwarmUI", "Models"), os.path.join(volume, "Models")]
     found: list[str] = []
     for candidate in candidates:
@@ -168,35 +183,37 @@ def _layouts(volume: str) -> list[str]:
     return found
 
 
-def find_model_root(volume_path: str, fallbacks: Sequence[str]) -> tuple[str, list[str]]:
-    """Picks the model root for a provider image's entrypoint, and says how it decided.
+def find_model_root(volume_path: str, mounts: Sequence[str]) -> tuple[str, list[str], str]:
+    """Picks the Models folder on a volume, and says how it decided.
 
     One rule for every provider, so the same volume behaves the same everywhere:
       - A configured `volume_path` is the only place searched: the path itself if it is a Models folder,
-        then `SwarmUI/Models`, then `Models` under it. If none exists the path itself is returned, so the
-        worker reports it as empty or unusable. It never quietly uses some other path instead.
-      - With no `volume_path`, the provider's usual mount points (`fallbacks`) are searched the same way.
+        then `SwarmUI/Models`, then `Models` under it. If there is none, that is a problem to report, and no
+        other path is used in its place.
+      - With no `volume_path`, the provider's usual mount points (`mounts`) are searched for `SwarmUI/Models`
+        and `Models`.
       - Among the folders found, one that holds model files beats one that holds none.
-    Returns the chosen folder (empty if there is none) and the lines to log. Never used when
-    SWARMUI_MODEL_ROOT is set: that is always taken as given.
+    Returns the chosen folder (empty if there is none), the lines to log, and the problem (empty if none).
+    Not used when SWARMUI_MODEL_ROOT is set: that is always taken as given.
     """
     notes: list[str] = []
     if volume_path:
-        found = _layouts(volume_path)
+        found = _layouts(volume_path, may_be_models_itself=True)
         if not found:
-            notes.append(f"The configured volume path {volume_path} holds no Models folder "
-                         "(looked for model folders in it, and for SwarmUI/Models and Models under it)")
-            return volume_path, notes
+            if not os.path.isdir(volume_path):
+                return "", notes, f"The configured volume path {volume_path} does not exist"
+            return "", notes, (f"The configured volume path {volume_path} holds no Models folder "
+                               "(looked for model folders in it, and for SwarmUI/Models and Models under it)")
     else:
-        found = [candidate for volume in fallbacks for candidate in _layouts(volume)]
+        found = [candidate for mount in mounts for candidate in _layouts(mount, may_be_models_itself=False)]
         if not found:
-            if fallbacks:
-                notes.append(f"No Models folder found on a volume (looked under {', '.join(fallbacks)})")
-            return "", notes
+            if mounts:
+                notes.append(f"No Models folder found on a volume (looked under {', '.join(mounts)})")
+            return "", notes, ""
     counts = [(candidate, count_model_files(candidate)) for candidate in found]
     chosen = next((candidate for candidate, files in counts if files), found[0])
     for candidate, files in counts:
         notes.append(f"Models folder {candidate}: {files} model files{' (using this one)' if candidate == chosen else ''}")
     if chosen != found[0]:
         notes.append(f"{found[0]} comes first but holds no model files, so {chosen} is used")
-    return chosen, notes
+    return chosen, notes, ""
