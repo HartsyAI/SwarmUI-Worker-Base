@@ -211,6 +211,10 @@ The supervisor runs on its own thread and event loop, so it keeps serving betwee
 
 Baking models into an image (for providers with no volume, such as Vast.ai Serverless) belongs in the provider image; see the [Vast worker](https://github.com/HartsyAI/Vast-Worker-SwarmUI#images).
 
+## Custom images
+
+A custom image adds your own extensions, ComfyUI node packs, models and settings files to a published RunPod or Vast worker image. You describe it in a short recipe (`kit/recipes/*.toml`) and run the "Custom image" workflow in your fork, or build it locally. A generic worker silently ignores settings from an extension it does not have; this is how to give it the extension. See [kit/README.md](kit/README.md).
+
 ## Development
 
 ```bash

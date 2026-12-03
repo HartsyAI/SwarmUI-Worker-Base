@@ -1,0 +1,12 @@
+schema_version = 1
+name = "custom-nodes"
+description = "Example: one ComfyUI node pack (KJNodes) added to a ComfyUI worker, for custom workflows. Copy it and change the pack."
+backend = "comfyui"
+
+# A node pack is a git repository at a commit. If it has a requirements.txt, that is installed under the image's
+# lock file, so nothing can replace torch. A pack that ships install.py, needs system packages or downloads its own
+# models is refused by the build; see kit/README.md.
+[[nodes]]
+folder = "ComfyUI-KJNodes"
+repo = "https://github.com/kijai/ComfyUI-KJNodes"
+commit = "a3e7a0ed74d89feaad635d11701a1901b74a0654"

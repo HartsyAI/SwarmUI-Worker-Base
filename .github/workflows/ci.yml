@@ -36,8 +36,11 @@ jobs:
           python-version: "3.12"
       # The same versions the image runs, from its lock file.
       - run: pip install -r docker/locks/worker.txt "pytest>=8" pyflakes
-      - run: python -m pyflakes src docker tests
+      - run: python -m pyflakes src docker tests kit
       - run: python -m pytest -q
+      # The kit's recipes, and what they point at: every commit can be fetched.
+      - run: python kit/recipe.py kit/recipes/*.toml kit/ci/*.toml
+      - run: python kit/check_sources.py kit/recipes/*.toml kit/ci/*.toml --no-models
 
   image:
     needs: unit
@@ -147,12 +150,25 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/smoke.sh "$LOCAL_TAG" "${{ matrix.backend }}"
 
+      # The kit builds a custom image on top of the image just built: an extension compiled in the SDK stage, a node pack
+      # (ComfyUI), a baked file and a Data file, then the same startup checks and the smoke test over the result.
+      - name: Custom image kit
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 kit/make_dockerfile.py "kit/ci/${{ matrix.backend }}.toml" --source "$LOCAL_TAG" --allow-unpinned --final-user swarm --out kit-build
+          docker buildx build --builder default -t "$LOCAL_TAG-kit" kit-build
+          python3 kit/verify_image.py "$LOCAL_TAG-kit" "$LOCAL_TAG" --recipe "${{ matrix.backend }}"
+          mkdir kit-logs
+          (cd kit-logs && bash ../tests/smoke/smoke.sh "$LOCAL_TAG-kit" "${{ matrix.backend }}" "$(cat ../kit-build/expected-backends)")
+
       - name: Upload smoke logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: smoke-${{ matrix.backend }}
-          path: smoke-*.log
+          path: |
+            smoke-*.log
+            kit-logs/smoke-*.log
           if-no-files-found: ignore
 
       - name: Vulnerability scan
