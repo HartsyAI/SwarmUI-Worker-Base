@@ -15,14 +15,14 @@ The workers are designed for the [Cloud Backends](https://github.com/HartsyAI/Sw
 - **Runs SwarmUI on loopback only.** SwarmUI trusts every local caller as its admin, so it never listens on a public interface.
 - **Puts an authenticated gateway in front of it.** Port `7801` is the only public port. Every HTTP and WebSocket request must carry `Authorization: Bearer <token>` (or the cookie from the optional one-time browser login). Requests without it get `401`. Between serverless leases no token is valid at all, and rotating the token cuts off every open connection.
 - **Releases a lease when idle.** Behind a provider adapter, the supervisor watches SwarmUI's own activity counters (`/API/GetGlobalStatus`) and releases the lease once no generation has run for the idle window, so provider billing stops. Standalone mode has no lease: a pod or instance runs until whoever started it stops it.
-- **Starts clean for every lease.** A new lease gets a new token. Ending a lease closes every open connection, interrupts anything still generating, and wipes outputs, so the next holder of a warm worker cannot reach the previous one's session or images.
-- **Fails safe.** If SwarmUI stops answering for five minutes (or the idle window, if longer), the lease ends. If SwarmUI exits, the worker process exits too, so the provider replaces it.
+- **Starts clean for every lease.** A serverless lease gets a new token (a worker configured with a fixed `worker_token` keeps it, and ending a lease only drops its connections). Ending a lease closes every open connection, interrupts anything still generating, and wipes outputs, so the next holder of a warm worker cannot reach the previous one's session or images.
+- **Fails safe.** If SwarmUI stops answering for five minutes (or the idle window, if longer), the lease ends. If SwarmUI exits, the worker process exits too, so the provider replaces it. If a lease ends and the worker cannot confirm that SwarmUI stopped generating, the worker retires itself: it refuses further leases and exits, so the next lease never shares a GPU with the last one's work.
 - **Keeps shared model storage safe.** When models live on a volume shared by several workers, each worker reads them through a private tree of symlinks, so SwarmUI's per-folder metadata databases are never written to shared storage.
 - **Says what it can do.** A worker is ready when its backends are running, not just when SwarmUI answers. It keeps the state of its backends (running, still loading, or errored with SwarmUI's last error lines) and of its models (no model root, an empty one, how many model files, or a root it could not use), for a provider adapter to pass on. A backend that cannot use the GPU is errored, never quietly running on the CPU: HartsyInference is set to CUDA outright.
 - **Starts fast, with no network.** SwarmUI, the backend, and every Python dependency the backend installs on first run are baked in. Auto-update and SwarmUI's update check are off. CI starts every image with networking disabled and requires its backends to come up.
 - **Is built from pinned inputs.** Both base images by digest, SwarmUI and ComfyUI by commit, both Python environments by lock file, and the HartsyInference engine by exact version. Each image carries a [build manifest](#build-manifest) saying what it was built from.
 
-With the private model tree (the default), files SwarmUI downloads at run time, such as a model's companion files, are written to that tree and not to the volume. They are gone when the worker stops, so put everything a model needs on the volume.
+With the private model tree (the default), files SwarmUI downloads at run time are written to that tree (`SWARMUI_SHADOW_ROOT`, `/tmp/swarmui-models`) and not to the volume. That covers downloads started through SwarmUI's own API and the companion files (a text encoder, a VAE) it fetches the first time a model is used. They are gone when the worker stops, so put everything a model needs on the volume. The tree is built once, when the worker starts: models added to the volume afterwards are not seen until the next worker starts.
 
 ## Tags
 
@@ -50,6 +50,14 @@ docker run --gpus all -p 7801:7801 \
 ```
 
 Connect a SwarmUI to it with a **Swarm API** backend, whose address is `http://<host>:7801` and whose `AuthorizationHeader` is `Bearer <token>`.
+
+### Connecting to a worker
+
+- **A browser gets `401`.** The gateway answers every request that has no `Authorization: Bearer <token>` header with `401`, and a browser cannot send that header from a plain address. This is intended. For debugging, set `SWARMUI_WORKER_ALLOW_URL_LOGIN=1`: opening `https://<host>/Text2Image?worker_token=<token>` then sets a cookie and redirects. Leave it off in production, since tokens in URLs end up in logs and history.
+- **Use the WebSocket routes for generation.** A provider's HTTP proxy may cut a plain request off while a model loads: RunPod's answers `524` after about 100 seconds. SwarmUI's WebSocket routes (for example `GenerateText2ImageWS`) keep the connection alive, and are what Cloud Backends uses.
+- **While SwarmUI starts**, a request with a valid token gets `503` (`worker_starting`, retry after 5 seconds), and `502` (`worker_upstream_down`) if SwarmUI cannot be reached.
+- **On RunPod Serverless**, list `7801/http` under the template's exposed HTTP ports. Without it the worker's proxy address answers `404`.
+- **Readable models.** The image runs as the unprivileged user `swarm` (uid 10001), so the mounted models must be readable by it.
 
 Serverless providers do not use standalone mode. Their images drive leases through the supervisor API (see [Building a provider image](#building-a-provider-image)).
 
@@ -95,7 +103,7 @@ The worker picks its model root when it starts, by one rule for every provider:
 1. `SWARMUI_MODEL_ROOT`, if set, is used exactly as given.
 2. Otherwise a `volume_path` in the worker config is the only place searched: the path itself if it is a Models folder (it is named `Models`, or holds one of SwarmUI's model folders such as `Stable-Diffusion`), then `SwarmUI/Models`, then `Models` under it.
 3. With no `volume_path`, each path in `SWARMUI_VOLUME_MOUNTS` is searched for `SwarmUI/Models` and `Models`.
-4. Among the folders found, one that holds model files beats one that holds none. The log says which was chosen and why.
+4. Among the folders found, the first in the search order that holds model files wins over any that hold none. The log says which was chosen and why.
 5. If nothing is found, the image's own `Models` folder is used.
 
 A configured `volume_path` with no Models folder (a new, empty volume, or a path that does not exist) is never swapped for some other path. The worker uses the image's own models, logs the problem, and reports it (`models.status` is `failed`, below).
@@ -177,12 +185,12 @@ async def serve_one_lease():
 
 ```json
 {
-  "models": {"status": "ready", "root": "/runpod-volume/Models", "files": 42, "hidden_baked_files": 0, "detail": ""},
+  "models": {"status": "ready", "root": "/runpod-volume/SwarmUI/Models", "files": 42, "hidden_baked_files": 0, "detail": ""},
   "backends": {"status": "running", "backends": [{"id": "0", "type": "comfyui_selfstart", "status": "running"}], "error": ""}
 }
 ```
 
-`models.status` is `ready`, `empty` (the model root holds no model files), `no_model_root` (there is no volume and the image holds no models), or `failed` (the configured volume or model root could not be used; `detail` says why, the image's own models are in use, and `files` counts those). `start()` does not raise for a failed backend or model root. A worker that never starts is replaced in a loop and never answers a lease, so the reason would reach nobody.
+`models.status` is `ready`, `empty` (the model root holds no model files), `no_model_root` (no Models folder was found on a volume or mount, and the image holds no models), or `failed` (the configured volume or model root could not be used; `detail` says why, the image's own models are in use, and `files` counts those). `start()` does not raise for a failed backend or model root. A worker that never starts is replaced in a loop and never answers a lease, so the reason would reach nobody.
 
 The worker finds the models itself (see [Where the models come from](#where-the-models-come-from)). A provider image only says where its provider mounts volumes:
 
@@ -217,11 +225,11 @@ The smoke test starts the image twice: once as shipped with a model folder mount
 
 A release is a tested image given its release tags. Nothing is built for it.
 
-1. From `main`, run the **CI** workflow by hand with the release version, for example `1.0.0`. It builds, tests and pushes `rc-1.0.0-<backend>`. It will not replace a candidate it already pushed for the same commit, since that one may be under test; a candidate from an older commit is replaced.
+1. From `main`, run the **CI** workflow by hand with the release version, for example `1.0.0`. It builds, tests and pushes `rc-1.0.0-<backend>`. Pushing needs the Docker Hub secrets and the repository variable `PUBLISH_IMAGES` set to `true`; without them CI builds and tests but pushes nothing, and pull requests from forks never push. It will not replace a candidate it already pushed for the same commit, since that one may be under test; a candidate from an older commit is replaced.
 2. Test those images on real GPUs.
 3. Tag the commit they were built from `v1.0.0` and push the tag. The **Release** workflow copies each candidate, by digest, to `1.0.0-<backend>` and `1.0-<backend>`.
 
-The Release workflow stops if there is no candidate, if the candidate was built from a different commit than the tag, or if the release tag already exists. The CI workflow cannot publish a release tag at all.
+The Release workflow first runs a **check** job for both backends and copies nothing until every check has passed. It stops if there is no candidate, if the registry cannot be read, if the candidate was built from a different commit than the tag, if the candidate's version label is not the tag's version, or if the release tag already points at a different image. A release tag that already points at this very candidate is fine, so a promotion that failed halfway can be re-run. The tag must be `v` and three numbers. The series tag (`1.0-<backend>`) only moves forward: releasing 1.0.1 after 1.0.5 leaves it alone. The CI workflow cannot publish a release tag at all.
 
 ## License
 

@@ -19,7 +19,7 @@ Sources were read directly: the official docs, plus the SDK source from pip whee
   - Job TTL: default 24h.
   - FlashBoot: on by default.
 - **The settings can be read by API:** `GET https://rest.runpod.io/v1/endpoints/{id}` returns `workersMax`, `workersMin`, `idleTimeout`, `executionTimeoutMs`, `scalerType`, `scalerValue`, `template.imageName`, `networkVolumeId`. This makes config validation possible.
-- **The proxy is public, with no auth.** `https://{podId}-{port}.proxy.runpod.net`. The RunPod docs say to "implement proper authentication in your application". It also has a 100s Cloudflare limit per HTTP response (a 524 after that), so generation must use SwarmUI's WebSocket routes, which SwarmSwarmBackend already does. Docs: https://docs.runpod.io/pods/configuration/expose-ports
+- **The proxy is public, with no auth.** `https://{podId}-{port}.proxy.runpod.net`. The RunPod docs say to "implement proper authentication in your application". It also has a 100s Cloudflare limit per HTTP response (a 524 after that), so generation must use SwarmUI's WebSocket routes, which SwarmSwarmBackend already does. Confirmed on live RunPod pods (2026-12-03): a plain `GenerateText2Image` call returned 524 while a model loaded, and the WebSocket route finished the same job. A serverless template also has to list `7801/http` under its exposed HTTP ports, or the worker's proxy address answers 404. Docs: https://docs.runpod.io/pods/configuration/expose-ports
 - **Pods API:** `POST /pods` has `env` and `name`, but **no label field**. Orphan detection keys off a name prefix plus an env marker.
 
 ### Load-balancing endpoint (REJECTED)
