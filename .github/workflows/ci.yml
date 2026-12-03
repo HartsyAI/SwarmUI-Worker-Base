@@ -84,9 +84,10 @@ jobs:
           else
             echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           fi
-          # The newest HartsyInference extension commit and published engine. The build is pinned to exactly these.
+          # The newest HartsyInference extension commit and the newest engine version every engine package has published.
+          # The build is pinned to exactly these.
           hartsy_ref="$(git ls-remote https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend refs/heads/main | cut -f1)"
-          hartsy_engine="$(curl -fsS https://api.nuget.org/v3-flatcontainer/hartsyinference/index.json | python3 -c 'import sys, json; print(json.load(sys.stdin)["versions"][-1])')"
+          hartsy_engine="$(python3 docker/resolve_engine.py)"
           if ! [[ "$hartsy_ref" =~ ^[0-9a-f]{40}$ ]] || [ -z "$hartsy_engine" ]; then
             echo "::error::Could not resolve the HartsyInference extension commit ('$hartsy_ref') or engine version ('$hartsy_engine')."
             exit 1
