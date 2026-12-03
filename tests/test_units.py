@@ -237,6 +237,20 @@ def test_redacting_filter_scrubs_messages_args_and_tracebacks():
 
 # ── Shadow model tree ────────────────────────────────────────────────────────
 
+def _can_symlink() -> bool:
+    """Windows only lets a process create symlinks with Developer Mode or elevation; Linux (the worker, and CI) always can."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            os.symlink(folder, os.path.join(folder, "link"))
+        except OSError:
+            return False
+    return True
+
+
+needs_symlinks = pytest.mark.skipif(not _can_symlink(), reason="this machine cannot create symlinks (Windows without Developer Mode)")
+
+@needs_symlinks
 def test_shadow_tree_links_files_and_keeps_metadata_dbs_private(tmp_path):
     src = tmp_path / "volume"
     (src / "Stable-Diffusion" / "sub").mkdir(parents=True)
@@ -255,6 +269,7 @@ def test_shadow_tree_links_files_and_keeps_metadata_dbs_private(tmp_path):
     assert (src / "Stable-Diffusion" / "model_metadata.ldb").read_bytes() == b"db"
 
 
+@needs_symlinks
 def test_shadow_tree_rebuild_replaces_old_tree_and_survives_cycles(tmp_path):
     src = tmp_path / "volume"
     (src / "Lora").mkdir(parents=True)
@@ -368,6 +383,7 @@ def test_model_root_given_as_the_image_models_hides_nothing(tmp_path):
     assert state.status == MODELS_READY and state.files == 1 and state.hidden_baked_files == 0
 
 
+@needs_symlinks
 def test_shadowed_model_root_is_linked_and_counted(tmp_path):
     volume = model_folder(tmp_path / "volume", "Stable-Diffusion/a.safetensors")
     shadow = tmp_path / "shadow"
