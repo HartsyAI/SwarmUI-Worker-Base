@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
 from swarmui_worker.config import WorkerConfig
 from swarmui_worker.idle import REASON_EXITED, REASON_IDLE, REASON_UNRESPONSIVE
 from swarmui_worker.models import build_shadow_tree
-from swarmui_worker.supervisor import Supervisor
+from swarmui_worker.supervisor import (BACKENDS_ERRORED, BACKENDS_LOADING, BACKENDS_NONE, BACKENDS_RUNNING,
+                                       BACKENDS_UNKNOWN, Supervisor)
 
 
 class FakeProcess:
@@ -18,10 +20,11 @@ class FakeProcess:
 
 
 class FakeApi:
-    def __init__(self, responses, interrupt=None):
+    def __init__(self, responses, interrupt=None, backends=None):
         self.responses = list(responses)
         self.calls: list[str] = []
         self.interrupt = interrupt or {"success": True}
+        self.backends = list(backends or [])
 
     async def call(self, route, body=None):
         self.calls.append(route)
@@ -29,6 +32,11 @@ class FakeApi:
             if isinstance(self.interrupt, Exception):
                 raise self.interrupt
             return self.interrupt
+        if route == "ListBackends":
+            item = self.backends.pop(0) if len(self.backends) > 1 else self.backends[0]
+            if isinstance(item, Exception):
+                raise item
+            return item
         if route != "GetGlobalStatus":
             return {"success": True}
         item = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
@@ -139,3 +147,118 @@ def test_unconfirmed_interrupt_retires_the_worker(tmp_path, interrupt):
             await sup.begin_lease()
         await asyncio.wait_for(sup.watch_process(), 2)
     asyncio.run(body())
+
+
+def backends(status_name: str) -> dict:
+    return {"0": {"id": 0, "type": "hartsyinference", "status": status_name, "enabled": True}}
+
+
+def wait_for_backends(sup: Supervisor, deadline: float = 10 ** 9) -> None:
+    asyncio.run(sup._wait_for_backends(deadline))
+
+
+def test_start_waits_until_the_backends_run(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=1.0)
+    api = FakeApi([IDLE], backends=[backends("waiting"), backends("loading"), backends("running")])
+    sup = make_supervisor(tmp_path, api)
+    wait_for_backends(sup)
+    assert api.calls == ["ListBackends"] * 3
+    assert sup.backend_state.status == BACKENDS_RUNNING
+    assert sup.state_report()["backends"]["backends"] == [{"id": "0", "type": "hartsyinference", "status": "running"}]
+
+
+def test_a_backend_that_stays_errored_is_reported_with_swarmuis_error(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=1.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("errored")]))
+    sup._errors.emit(logging.LogRecord("swarmui", logging.INFO, "", 0, "%s",
+                                       ("12:00:00.000 [Error] CUDA driver 550 is older than the required 580",), None))
+    wait_for_backends(sup)
+    assert sup.backend_state.status == BACKENDS_ERRORED
+    assert sup.backend_state.error == "CUDA driver 550 is older than the required 580"
+
+
+def test_a_backend_errored_for_one_check_is_given_a_second(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=1.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("errored"), backends("loading"), backends("running")]))
+    wait_for_backends(sup)
+    assert sup.backend_state.status == BACKENDS_RUNNING
+
+
+def test_backends_still_loading_at_the_deadline_do_not_block_the_worker(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=100.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("loading")]))
+    wait_for_backends(sup, deadline=250.0)
+    assert sup.backend_state.status == BACKENDS_LOADING
+
+
+def test_no_backend_and_a_silent_api_are_told_apart(tmp_path, monkeypatch):
+    fast_clock(monkeypatch, step=100.0)
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[{}]))
+    wait_for_backends(sup)
+    assert sup.backend_state.status == BACKENDS_NONE
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[RuntimeError("connection refused")]))
+    wait_for_backends(sup, deadline=250.0)
+    assert sup.backend_state.status == BACKENDS_UNKNOWN and "connection refused" in sup.backend_state.error
+
+
+def test_start_gives_the_backends_a_window_of_their_own(tmp_path, monkeypatch):
+    """Preparing the models and starting SwarmUI must not eat the time the backends get to come up."""
+    import swarmui_worker.supervisor as supervisor_mod
+    from swarmui_worker.models import ModelState
+
+    sup = make_supervisor(tmp_path, FakeApi([IDLE], backends=[backends("running")]), SWARMUI_BOOT_TIMEOUT="100")
+    clock = [1000.0]
+    monkeypatch.setattr(supervisor_mod.time, "monotonic", lambda: clock[0])
+
+    def prepare(*args):
+        clock[0] += 90  # a slow volume walk
+        return "", ModelState("empty", "", 0)
+
+    class Gateway:
+        async def set_token(self, token): pass
+        async def start(self, *args): pass
+        def set_upstream_ready(self, ready): pass
+
+    class Process:
+        running = True
+        async def start(self): pass
+        async def wait_until_up(self, api, timeout): clock[0] += 5
+
+    seen = []
+
+    async def wait(deadline):
+        seen.append(deadline - clock[0])
+
+    monkeypatch.setattr(supervisor_mod, "prepare_model_root", prepare)
+    monkeypatch.setattr(supervisor_mod, "write_settings", lambda *a: None)
+    sup.gateway, sup.process = Gateway(), Process()
+    monkeypatch.setattr(sup, "_wait_for_backends", wait)
+    asyncio.run(sup.start())
+    assert seen == [100.0]  # the full boot timeout, not what was left of it after 95 seconds
+
+
+def test_swarmuis_output_reaches_the_error_capture_whatever_the_log_level():
+    from swarmui_worker.swarm import SwarmProcess, swarm_log
+    from swarmui_worker.supervisor import RecentErrors
+
+    errors = RecentErrors()
+    process = SwarmProcess("/nowhere", 7801, on_line=errors.feed)
+    previous = swarm_log.level
+    swarm_log.setLevel(logging.CRITICAL)  # as SWARMUI_LOG_LEVEL=ERROR would leave the info-level relay
+    try:
+        process._relay_line("12:00:00.000 [Error] backend exploded")
+    finally:
+        swarm_log.setLevel(previous)
+    assert errors.text() == "backend exploded"
+
+
+def test_a_lease_ending_clears_swarmuis_error_lines_so_the_next_holder_never_sees_them(tmp_path):
+    sup = make_supervisor(tmp_path, FakeApi([IDLE]))
+
+    async def body():
+        await sup.begin_lease()
+        sup._errors.feed("12:00:00.000 [Error] generation of 'a private prompt' failed")
+        assert "private prompt" in sup._errors.text()
+        await sup.end_lease()
+    asyncio.run(body())
+    assert sup._errors.text() == ""

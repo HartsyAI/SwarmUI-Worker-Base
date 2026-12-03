@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Mapping, Optional
 
 from . import logs
-from .startup import TRANSPORT_KEY, ConfigError, StartupConfig
+from .startup import ConfigError, StartupConfig, TRANSPORT_KEY, volume_mounts
 
 __all__ = ["ConfigError", "WorkerConfig", "generate_token"]
 
@@ -37,6 +37,19 @@ def _get_int(env: Mapping[str, str], name: str, default: int, minimum: int, maxi
     if value < minimum or value > maximum:
         raise ConfigError(f"{name} must be between {minimum} and {maximum}, got {value}")
     return value
+
+
+SWARM_LOG_LEVELS = ("verbose", "debug", "info", "init", "warning", "error", "none")
+"""The values SwarmUI's --loglevel takes."""
+
+
+def _get_choice(env: Mapping[str, str], name: str, default: str, choices: tuple[str, ...]) -> str:
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in choices:
+        raise ConfigError(f"{name} must be one of {', '.join(choices)}, got '{raw}'")
+    return raw
 
 
 def _get_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
@@ -71,7 +84,13 @@ class WorkerConfig:
     token: Optional[str] = field(repr=False)
     """Fixed worker token from the startup config, or None to generate one per lease."""
     model_root: str
-    """Where the models live (e.g. a network volume). Empty means the image's own Models folder."""
+    """The Models folder to use, exactly as given (SWARMUI_MODEL_ROOT). Empty means the worker looks for it on
+    the volume, and uses the image's own Models folder if it finds none."""
+    volume_path: str
+    """Where the provider mounted the volume with the models, from the startup config. When set, it is the
+    only place searched for a Models folder."""
+    volume_mounts: tuple[str, ...]
+    """The provider's usual mount points, searched when no volume path is configured."""
     shadow_models: bool
     """Give this worker a private model tree of symlinks, so SwarmUI's per-folder metadata databases
     are never written onto storage shared with other workers."""
@@ -86,7 +105,7 @@ class WorkerConfig:
     poll_interval: float
     """Seconds between activity checks."""
     boot_timeout: float
-    """Longest SwarmUI may take to start answering."""
+    """Longest SwarmUI may take to start answering, and then the longest the worker waits for its backends to run."""
     tls_cert: str
     """PEM certificate for the gateway, or empty for plain HTTP (e.g. behind RunPod's HTTPS proxy).
     Vast.ai instances provide one at /etc/instance.crt, signed by Vast's root CA."""
@@ -99,6 +118,8 @@ class WorkerConfig:
     """Emit one JSON object per log line."""
     log_level: str
     """Python log level name."""
+    swarm_log_level: str
+    """SwarmUI's own log level, or empty for SwarmUI's default. `debug` shows what its backends do while they start."""
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "WorkerConfig":
@@ -127,6 +148,8 @@ class WorkerConfig:
             public_port=startup.public_port,
             token=startup.worker_token,
             model_root=env.get("SWARMUI_MODEL_ROOT", "").strip(),
+            volume_path=startup.volume_path or "",
+            volume_mounts=volume_mounts(env),
             shadow_models=_get_bool(env, "SWARMUI_SHADOW_MODELS", True),
             shadow_root=env.get("SWARMUI_SHADOW_ROOT", "/tmp/swarmui-models"),
             idle_seconds=_get_float(env, "SWARMUI_IDLE_SECONDS", 120.0, 5.0),
@@ -139,4 +162,5 @@ class WorkerConfig:
             allow_url_login=_get_bool(env, "SWARMUI_WORKER_ALLOW_URL_LOGIN", False),
             log_json=_get_bool(env, "SWARMUI_LOG_JSON", True),
             log_level=env.get("SWARMUI_LOG_LEVEL", "INFO").upper(),
+            swarm_log_level=_get_choice(env, "SWARMUI_SWARM_LOG_LEVEL", "", SWARM_LOG_LEVELS),
         )

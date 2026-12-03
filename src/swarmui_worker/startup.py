@@ -119,16 +119,45 @@ def _string(data: Mapping[str, Any], name: str) -> Optional[str]:
     return value.strip() or None
 
 
+MOUNTS_KEY = "SWARMUI_VOLUME_MOUNTS"
+"""Environment variable naming where a provider mounts a volume: absolute paths, separated by ':'."""
+
+
+def volume_mounts(env: Optional[Mapping[str, str]] = None) -> tuple[str, ...]:
+    """The mount points to search for models when no volume path is configured. A provider image sets these."""
+    env = os.environ if env is None else env
+    mounts = tuple(part.strip() for part in env.get(MOUNTS_KEY, "").split(":") if part.strip())
+    for mount in mounts:
+        if not mount.startswith("/") or any(ord(c) < 32 or ord(c) == 127 for c in mount):
+            raise ConfigError(f"{MOUNTS_KEY} must be absolute paths separated by ':', got '{mount}'")
+    return mounts
+
+
 def main(args: list[str]) -> int:
-    """Prints one non-secret field for a shell entrypoint. The token cannot be printed."""
-    if args != ["volume_path"]:
-        print("usage: python -m swarmui_worker.startup volume_path", file=sys.stderr)
+    """Answers questions about the startup config, for a shell or a test. The token cannot be printed.
+
+    `volume_path` prints that field. `model_root` prints the Models folder the worker would pick on its volume
+    (see `models.find_model_root`; empty when there is none), and writes how it decided to stderr. The worker
+    itself does this search when it starts; this command only shows the answer.
+    """
+    if args not in (["volume_path"], ["model_root"]):
+        print("usage: python -m swarmui_worker.startup volume_path | model_root", file=sys.stderr)
         return 2
     try:
-        print(StartupConfig.from_env().volume_path or "")
+        volume_path = StartupConfig.from_env().volume_path or ""
+        mounts = volume_mounts()
     except ConfigError as ex:
         print(f"Invalid configuration: {ex}", file=sys.stderr)
         return 2
+    if args == ["volume_path"]:
+        print(volume_path)
+        return 0
+    from .models import find_model_root
+    root, notes, problem = find_model_root(volume_path, mounts)
+    for line in [*notes, problem]:
+        if line:
+            print(line, file=sys.stderr)
+    print(root)
     return 0
 
 

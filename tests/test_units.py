@@ -14,10 +14,13 @@ from swarmui_worker import logs
 from swarmui_worker.config import ConfigError, WorkerConfig
 from swarmui_worker.idle import (REASON_IDLE, REASON_MAX_LIFETIME, REASON_NEVER_USED, IdleMonitor,
                                  is_busy)
-from swarmui_worker.models import build_shadow_tree
-from swarmui_worker.startup import TRANSPORT_KEY, StartupConfig
+from swarmui_worker.models import (MODELS_EMPTY, MODELS_FAILED, MODELS_NONE, MODELS_READY, build_shadow_tree,
+                                   count_model_files, find_model_root, prepare_model_root)
+from swarmui_worker.startup import TRANSPORT_KEY, StartupConfig, volume_mounts
 from swarmui_worker.startup import main as startup_main
-from swarmui_worker.swarm import child_env
+from swarmui_worker.supervisor import (BACKENDS_ERRORED, BACKENDS_LOADING, BACKENDS_NONE, BACKENDS_RUNNING,
+                                       BACKENDS_UNKNOWN, RecentErrors, summarize_backends)
+from swarmui_worker.swarm import child_env, write_settings
 
 
 class Clock:
@@ -289,3 +292,258 @@ def test_lease_limits_honor_client_values_within_bounds():
     assert sup.lease_limits(300, 900, 1800) == (300.0, 900.0, 1800.0)
     # Out-of-range requests are clamped; the cap can only be lowered.
     assert sup.lease_limits(1, 99999, 99999) == (5.0, 3600.0, 3600.0)
+
+
+def test_swarmui_log_level_is_optional_and_checked():
+    assert WorkerConfig.from_env({}).swarm_log_level == ""
+    assert WorkerConfig.from_env({"SWARMUI_SWARM_LOG_LEVEL": " Debug "}).swarm_log_level == "debug"
+    with pytest.raises(ConfigError, match="SWARMUI_SWARM_LOG_LEVEL"):
+        WorkerConfig.from_env({"SWARMUI_SWARM_LOG_LEVEL": "loud"})
+
+
+def test_recent_errors_redacts_secrets():
+    logs.register_secret("s3cret-worker-token-value-0123456789")
+    try:
+        errors = RecentErrors()
+        errors.emit(logging.LogRecord("swarmui", logging.INFO, "", 0, "%s",
+                                      ("12:00:00.000 [Error] refused s3cret-worker-token-value-0123456789",), None))
+        assert "s3cret" not in errors.text() and "refused" in errors.text()
+    finally:
+        logs.forget_secret("s3cret-worker-token-value-0123456789")
+
+
+# ── worker settings ──────────────────────────────────────────────────────────
+
+def test_settings_turn_off_the_update_check_and_set_the_model_root(tmp_path):
+    write_settings(str(tmp_path), "/models")
+    text = (tmp_path / "Data" / "Settings.fds").read_text(encoding="utf-8")
+    assert "IsInstalled: true\n" in text
+    assert "Maintenance:\n\tCheckForUpdates: false\n" in text
+    assert "Paths:\n\tModelRoot: /models\n" in text
+    write_settings(str(tmp_path), "")
+    assert "ModelRoot" not in (tmp_path / "Data" / "Settings.fds").read_text(encoding="utf-8")
+
+
+# ── model state ──────────────────────────────────────────────────────────────
+
+def model_folder(root, *names):
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def test_only_model_files_are_counted(tmp_path):
+    root = model_folder(tmp_path / "m", "Stable-Diffusion/a.safetensors", "Lora/sub/b.GGUF", "Lora/readme.txt",
+                        "Stable-Diffusion/model_metadata.ldb")
+    assert count_model_files(str(root)) == 2
+    assert count_model_files(str(tmp_path / "missing")) == 0
+
+
+def test_no_model_root_uses_the_image_models_or_reports_none(tmp_path):
+    image = model_folder(tmp_path / "image")
+    root, state = prepare_model_root("", True, str(tmp_path / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_NONE and state.files == 0
+    model_folder(image, "diffusion_models/baked.safetensors")
+    root, state = prepare_model_root("", True, str(tmp_path / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_READY and state.files == 1 and state.hidden_baked_files == 0
+
+
+def test_model_root_reports_ready_empty_and_hidden_baked_models(tmp_path):
+    image = model_folder(tmp_path / "image", "diffusion_models/baked.safetensors")
+    volume = model_folder(tmp_path / "volume")
+    root, state = prepare_model_root(str(volume), False, str(tmp_path / "shadow"), str(image))
+    assert root == str(volume) and state.status == MODELS_EMPTY and state.hidden_baked_files == 1
+    model_folder(volume, "Stable-Diffusion/a.safetensors", "Lora/b.safetensors")
+    root, state = prepare_model_root(str(volume), False, str(tmp_path / "shadow"), str(image))
+    assert state.status == MODELS_READY and state.files == 2 and state.hidden_baked_files == 1
+    assert state.to_json() == {"status": "ready", "root": str(volume), "files": 2, "hidden_baked_files": 1, "detail": ""}
+
+
+def test_model_root_given_as_the_image_models_hides_nothing(tmp_path):
+    image = model_folder(tmp_path / "image", "diffusion_models/baked.safetensors")
+    _, state = prepare_model_root(str(image), False, str(tmp_path / "shadow"), str(image))
+    assert state.status == MODELS_READY and state.files == 1 and state.hidden_baked_files == 0
+
+
+def test_shadowed_model_root_is_linked_and_counted(tmp_path):
+    volume = model_folder(tmp_path / "volume", "Stable-Diffusion/a.safetensors")
+    shadow = tmp_path / "shadow"
+    root, state = prepare_model_root(str(volume), True, str(shadow), str(tmp_path / "image"))
+    assert root == str(shadow) and state.status == MODELS_READY and state.files == 1
+    assert (shadow / "Stable-Diffusion" / "a.safetensors").is_symlink()
+
+
+def test_unusable_model_root_falls_back_instead_of_stopping_the_worker(tmp_path):
+    image = model_folder(tmp_path / "image", "diffusion_models/baked.safetensors")
+    root, state = prepare_model_root(str(tmp_path / "missing"), True, str(tmp_path / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_FAILED and state.files == 1 and "does not exist" in state.detail
+    volume = model_folder(tmp_path / "volume", "a.safetensors")
+    # A shadow root inside the model root would be wiped along with the models.
+    root, state = prepare_model_root(str(volume), True, str(volume / "shadow"), str(image))
+    assert root == "" and state.status == MODELS_FAILED and (volume / "a.safetensors").exists()
+
+
+# ── choosing the model root ──────────────────────────────────────────────────
+
+def test_a_configured_volume_path_is_the_only_place_searched(tmp_path):
+    volume = tmp_path / "volume"
+    other = model_folder(tmp_path / "other" / "Models", "Stable-Diffusion/a.safetensors").parent
+    model_folder(volume / "Models")
+    root, notes, problem = find_model_root(str(volume), [str(other)])
+    # The other mount point has models and the configured one has none, and it is still not used.
+    assert root == str(volume / "Models") and "0 model files" in notes[0] and problem == ""
+
+
+def test_a_configured_volume_path_with_no_models_folder_is_a_problem_not_a_fallback(tmp_path):
+    other = model_folder(tmp_path / "other" / "Models", "Stable-Diffusion/a.safetensors").parent
+    (tmp_path / "bare").mkdir()
+    root, _, problem = find_model_root(str(tmp_path / "bare"), [str(other)])
+    assert root == "" and "holds no Models folder" in problem
+    root, _, problem = find_model_root(str(tmp_path / "missing"), [str(other)])
+    assert root == "" and "does not exist" in problem
+
+
+def test_a_volume_path_that_is_the_models_folder_is_used_as_it_is(tmp_path):
+    named = model_folder(tmp_path / "vol" / "Models", "Lora/a.safetensors")
+    assert find_model_root(str(named), [])[0] == str(named)
+    # Recognised by what it holds, whatever it is called.
+    unnamed = model_folder(tmp_path / "my-stuff", "diffusion_models/a.safetensors")
+    assert find_model_root(str(unnamed), [])[0] == str(unnamed)
+
+
+def test_a_mount_point_is_never_taken_for_the_models_folder_itself(tmp_path):
+    # Someone's /workspace with a checkpoints folder in it is not a Models folder nobody configured.
+    mount = model_folder(tmp_path / "workspace", "checkpoints/a.safetensors")
+    assert find_model_root("", [str(mount)]) == ("", [f"No Models folder found on a volume (looked under {mount})"], "")
+
+
+def test_the_version_1_layout_comes_first_unless_it_is_empty(tmp_path):
+    volume = tmp_path / "volume"
+    old = model_folder(volume / "SwarmUI" / "Models", "Stable-Diffusion/old.safetensors")
+    new = model_folder(volume / "Models", "Stable-Diffusion/new.safetensors")
+    root, notes, _ = find_model_root(str(volume), [])
+    assert root == str(old) and len(notes) == 2 and "(using this one)" in notes[0]
+    (old / "Stable-Diffusion" / "old.safetensors").unlink()
+    root, notes, _ = find_model_root(str(volume), [])
+    assert root == str(new) and "holds no model files" in notes[-1]
+
+
+def test_without_a_volume_path_the_usual_mount_points_are_searched(tmp_path):
+    first = tmp_path / "runpod-volume"
+    second = tmp_path / "workspace"
+    assert find_model_root("", [str(first), str(second)]) == (
+        "", [f"No Models folder found on a volume (looked under {first}, {second})"], "")
+    assert find_model_root("", []) == ("", [], "")
+    model_folder(first / "Models")
+    model_folder(second / "Models", "Stable-Diffusion/a.safetensors")
+    # An empty folder on the first mount point loses to one with models on the second.
+    assert find_model_root("", [str(first), str(second)])[0] == str(second / "Models")
+    (second / "Models" / "Stable-Diffusion" / "a.safetensors").unlink()
+    assert find_model_root("", [str(first), str(second)])[0] == str(first / "Models")
+
+
+def test_the_worker_finds_the_models_on_its_volume_by_itself(tmp_path):
+    image = model_folder(tmp_path / "image")
+    volume = tmp_path / "volume"
+    model_folder(volume / "Models", "Stable-Diffusion/a.safetensors")
+    root, state = prepare_model_root("", False, str(tmp_path / "shadow"), str(image), volume_path=str(volume))
+    assert root == str(volume / "Models") and state.status == MODELS_READY and state.root == str(volume / "Models")
+    root, state = prepare_model_root("", False, str(tmp_path / "shadow"), str(image), mounts=[str(volume)])
+    assert root == str(volume / "Models") and state.files == 1
+
+
+def test_a_volume_with_no_models_folder_leaves_the_baked_models_in_use(tmp_path):
+    # What Cloud Backends sets up for a new pod: a volume path is always configured, and the volume starts empty.
+    image = model_folder(tmp_path / "image", "diffusion_models/baked.safetensors")
+    (tmp_path / "volume").mkdir()
+    for volume in (tmp_path / "volume", tmp_path / "missing"):
+        root, state = prepare_model_root("", True, str(tmp_path / "shadow"), str(image), volume_path=str(volume))
+        assert root == "" and state.status == MODELS_FAILED
+        assert state.root == str(volume) and state.files == 1 and state.hidden_baked_files == 0
+        assert str(volume) in state.detail
+    assert not (tmp_path / "shadow").exists()
+
+
+def test_an_explicit_model_root_is_taken_as_given_whatever_the_volume_holds(tmp_path):
+    image = model_folder(tmp_path / "image")
+    volume = tmp_path / "volume"
+    model_folder(volume / "Models", "Stable-Diffusion/a.safetensors")
+    chosen = model_folder(tmp_path / "chosen")
+    root, state = prepare_model_root(str(chosen), False, str(tmp_path / "shadow"), str(image),
+                                     volume_path=str(volume), mounts=[str(volume)])
+    assert root == str(chosen) and state.status == MODELS_EMPTY and state.root == str(chosen)
+
+
+def test_volume_mounts_come_from_the_environment_and_are_checked():
+    assert volume_mounts({}) == ()
+    assert volume_mounts({"SWARMUI_VOLUME_MOUNTS": " /runpod-volume : /workspace:"}) == ("/runpod-volume", "/workspace")
+    assert WorkerConfig.from_env({"SWARMUI_VOLUME_MOUNTS": "/workspace"}).volume_mounts == ("/workspace",)
+    assert WorkerConfig.from_env({TRANSPORT_KEY: '{"volume_path": "/vol"}'}).volume_path == "/vol"
+    assert WorkerConfig.from_env({}).volume_path == ""
+    with pytest.raises(ConfigError, match="SWARMUI_VOLUME_MOUNTS"):
+        WorkerConfig.from_env({"SWARMUI_VOLUME_MOUNTS": "workspace"})
+
+
+def test_the_model_root_command_shows_what_the_worker_would_pick(monkeypatch, capsys):
+    asked = []
+
+    def fake_find(volume_path, mounts):
+        asked.append((volume_path, tuple(mounts)))
+        if volume_path == "/bare":
+            return "", [], "The configured volume path /bare holds no Models folder"
+        return "/vol/Models", ["Models folder /vol/Models: 1 model files (using this one)"], ""
+    monkeypatch.setattr("swarmui_worker.models.find_model_root", fake_find)
+    monkeypatch.setenv("SWARMUI_VOLUME_MOUNTS", "/runpod-volume:/workspace")
+    monkeypatch.setenv(TRANSPORT_KEY, json.dumps({"volume_path": "/vol"}))
+    assert startup_main(["model_root"]) == 0
+    out = capsys.readouterr()
+    assert out.out == "/vol/Models\n" and "1 model files" in out.err
+    monkeypatch.setenv(TRANSPORT_KEY, json.dumps({"volume_path": "/bare"}))
+    assert startup_main(["model_root"]) == 0
+    out = capsys.readouterr()
+    assert out.out == "\n" and "holds no Models folder" in out.err
+    assert asked == [("/vol", ("/runpod-volume", "/workspace")), ("/bare", ("/runpod-volume", "/workspace"))]
+    monkeypatch.setenv(TRANSPORT_KEY, '{"unknown": 1}')
+    assert startup_main(["model_root"]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "Invalid configuration" in out.err
+    assert startup_main(["model_root", "/extra"]) == 2
+    assert startup_main(["nonsense"]) == 2
+
+
+# ── backend state ────────────────────────────────────────────────────────────
+
+def backend(status_name: str, kind: str = "comfyui_selfstart", enabled: bool = True) -> dict:
+    return {"type": kind, "status": status_name, "enabled": enabled, "id": 0}
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ({"0": backend("running")}, BACKENDS_RUNNING),
+    ({"0": backend("running"), "1": backend("loading", "audio-backend")}, BACKENDS_LOADING),
+    ({"0": backend("running"), "1": backend("errored", "audio-backend")}, BACKENDS_ERRORED),
+    ({"0": backend("waiting")}, BACKENDS_LOADING),
+    ({"0": backend("disabled"), "1": backend("running", enabled=False)}, BACKENDS_NONE),
+    ({}, BACKENDS_NONE),
+    ({"error": "nope", "error_id": "x"}, BACKENDS_UNKNOWN),
+])
+def test_backend_replies_are_summarized(reply, expected):
+    assert summarize_backends(reply).status == expected
+
+
+def test_backend_summary_lists_only_enabled_backends():
+    state = summarize_backends({"0": backend("RUNNING"), "1": backend("disabled", "audio-backend")})
+    assert state.to_json() == {"status": "running", "error": "",
+                               "backends": [{"id": "0", "type": "comfyui_selfstart", "status": "running"}]}
+
+
+def test_recent_errors_keeps_only_error_lines_newest_last():
+    errors = RecentErrors(keep=3)
+    for line in ("12:00:00.000 [Init] starting", "12:00:01.000 [Error] one", "12:00:02.000 [Warning] w",
+                 "12:00:03.000 [Error] two", "12:00:04.000 [Error] three", "12:00:05.000 [Error] four"):
+        errors.emit(logging.LogRecord("swarmui", logging.INFO, "", 0, "%s", (line,), None))
+    assert errors.text() == "two | three | four"
+    assert errors.text(last=1) == "four"
+    assert len(errors.text(limit=5)) == 5
