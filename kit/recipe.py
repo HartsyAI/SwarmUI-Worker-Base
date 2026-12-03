@@ -94,7 +94,7 @@ def _folders(items: Any, kind: str, problems: list[str], reserved: tuple[str, ..
             problems.append(f"{where}: a folder name cannot end in .delete or .disable")
         if folder in reserved:
             problems.append(f"{where}: {folder} is already in the image")
-        if folder.lower() in seen:
+        if folder and folder.lower() in seen:
             problems.append(f"{where}: folder '{folder}' is listed twice")
         seen.add(folder.lower())
         repo = _text(item, "repo", _REPO, where, problems, "an https:// repository URL")
@@ -130,7 +130,7 @@ def check(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
     if backend not in BACKENDS:
         problems.append(f"recipe: 'backend' must be one of {', '.join(BACKENDS)}")
     tested_with = raw.get("tested_with", "")
-    if tested_with and (not isinstance(tested_with, str) or not _TAG.match(tested_with)):
+    if tested_with != "" and (not isinstance(tested_with, str) or not _TAG.match(tested_with)):
         problems.append("recipe: 'tested_with' must be an image tag, like 2.0.0-comfyui")
         tested_with = ""
 
@@ -154,10 +154,10 @@ def check(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
         if not safe_relative_path(path):
             problems.append(f"{where}: 'path' must be a relative path under the Models folder, like Stable-Diffusion/model.safetensors")
             path = ""
-        if path in seen_paths:
+        if path and path in seen_paths:
             problems.append(f"{where}: path '{path}' is listed twice")
         seen_paths.add(path)
-        sha = _text(item, "sha256", _SHA256, where, problems, "the file's 64-character lowercase sha256")
+        sha =_text(item, "sha256", _SHA256, where, problems, "the file's 64-character lowercase sha256")
         url = _text(item, "url", _URL, where, problems, "an https:// download URL")
         models.append({"path": path, "sha256": sha, "url": url})
 
@@ -187,10 +187,10 @@ def check(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
             path = ""
         elif path.split("/")[0] in RESERVED_DATA:
             problems.append(f"{where}: {path.split('/')[0]} is written by the image's own build and cannot be supplied")
-        if path in seen_paths:
+        if path and path in seen_paths:
             problems.append(f"{where}: path '{path}' is listed twice")
         seen_paths.add(path)
-        content = item.get("content")
+        content =item.get("content")
         if not isinstance(content, str) or len(content) > 65536 or "\0" in content:
             problems.append(f"{where}: 'content' must be text of at most 64 KB")
             content = ""

@@ -26,7 +26,7 @@ MANIFEST = os.environ.get("SWARMUI_BUILD_MANIFEST", "/opt/worker/build-manifest.
 WORKER_PYTHON = "/opt/worker/venv/bin/python"
 COMFYUI_DIR = os.path.join(SWARM_DIR, "dlbackend", "ComfyUI")
 # Where a custom image's build (kit/) leaves its recipe and the reports of what it installed.
-KIT_INFO = os.environ.get("SWARMUI_KIT_INFO", "/opt/worker/kit-info")
+KIT_INFO = os.environ.get("KIT_INFO", "/opt/worker/kit-info")
 # OS packages worth a line in the manifest. They come from the distribution's repositories at build
 # time, so unlike everything else here their versions are recorded rather than pinned.
 OS_PACKAGES = ("python3", "aspnetcore-runtime-8.0", "ffmpeg", "git", "tini", "libgl1", "libglib2.0-0t64", "ca-certificates")
