@@ -425,3 +425,41 @@ def test_a_model_is_checked_against_its_sha256(tmp_path):
     assert json.loads((tmp_path / "info" / "models" / "Stable-Diffusion_m.safetensors.json").read_text())["bytes"] == 11
     bad = run_script("fetch_model.sh", env, "Stable-Diffusion/n.safetensors", "0" * 64, "https://example.com/m", cwd=tmp_path)
     assert bad.returncode != 0
+
+
+FAKE_DOTNET = """#!/usr/bin/env bash
+# Stands in for `dotnet build <project> -c Release -o <out>/ <props>`: records the project file, leaves the DLL.
+project="$2"; out="$6"; props="$7"
+cp "$project" "$FAKE_LOG"
+name="${props##*TargetName=}"
+mkdir -p "$out"; touch "$out$name.dll"
+"""
+
+
+@needs_bash
+@pytest.mark.parametrize("own_project", [False, True])
+def test_an_extension_without_a_project_file_gets_the_one_swarmui_writes(tmp_path, own_project):
+    files = {"Extension.cs": "// source\n"}
+    if own_project:
+        files["Own.csproj"] = "<Project />\n"
+    commit = make_repo(tmp_path / "repo", files)
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "dotnet").write_text(FAKE_DOTNET, newline="\n")
+    (fake / "dotnet").chmod(0o755)
+    swarm = tmp_path / "swarm"
+    swarm.mkdir()
+    env = {**os.environ, "SWARMUI_DIR": swarm.as_posix(), "FAKE_LOG": (tmp_path / "project.txt").as_posix(),
+           "PATH": str(fake) + os.pathsep + os.environ["PATH"]}
+    result = subprocess.run([shutil.which("bash"), (ROOT / "docker" / "build_extension.sh").as_posix(), "SwarmUI-Example",
+                             (tmp_path / "repo").as_posix(), commit], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    project = (tmp_path / "project.txt").read_text()
+    if own_project:
+        assert project == "<Project />\n"
+    else:
+        # What SwarmUI's ExtensionsManager.ReferenceCsproj writes, so the extension builds the way it would at startup.
+        assert project.splitlines() == [
+            '<Project Sdk="Microsoft.NET.Sdk.Web">', "    <PropertyGroup>", "        <AssemblyName>MyUnconfiguredExtension</AssemblyName>",
+            "    </PropertyGroup>", '    <Import Project="../../SwarmUI.extension.props" />', "</Project>"]
+    assert (swarm / "src" / "bin" / "extensions" / "SwarmExtensionSwarmUI-Example" / f"SwarmExtensionSwarmUI-Example-{commit[:8]}.dll").exists()

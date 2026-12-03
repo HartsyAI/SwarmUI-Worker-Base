@@ -13,7 +13,8 @@
 #     <hash> is the first 8 characters of `git rev-parse HEAD` in the extension's folder;
 #   - `dotnet build <project> -c Release -o <that folder>` with BaseIntermediateOutputPath set to
 #     src/obj/extensions/SwarmExtension<folder>/ and TargetName set to the DLL's name;
-#   - the extension's own bin/ and obj/ folders must not exist.
+#   - the extension's own bin/ and obj/ folders must not exist;
+#   - an extension with no project file gets the generated SwarmAutoGenExtensionProjectFile.csproj.
 set -euo pipefail
 
 folder="${1:?folder}"
@@ -56,6 +57,13 @@ fi
 # under src/Extensions does, so it really takes whichever the file system lists first. With more than
 # one project file that is not predictable, and this build could pick a different one than SwarmUI.
 mapfile -t projects < <(find "$ext" -maxdepth 1 -name '*.csproj' | sort)
+if [ "${#projects[@]}" -eq 0 ]; then
+    # An extension with no project file of its own gets the one SwarmUI writes for it (ExtensionsManager.ReferenceCsproj).
+    # Many extensions are just source files and rely on this.
+    printf '%s
+' '<Project Sdk="Microsoft.NET.Sdk.Web">' '    <PropertyGroup>'         '        <AssemblyName>MyUnconfiguredExtension</AssemblyName>' '    </PropertyGroup>'         '    <Import Project="../../SwarmUI.extension.props" />' '</Project>' > "$ext/SwarmAutoGenExtensionProjectFile.csproj"
+    projects=("$ext/SwarmAutoGenExtensionProjectFile.csproj")
+fi
 if [ "${#projects[@]}" -ne 1 ]; then
     echo "Extension '$folder' has ${#projects[@]} project files at its top level; exactly one is supported" >&2
     exit 1
