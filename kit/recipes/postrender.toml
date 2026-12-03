@@ -1,0 +1,18 @@
+schema_version = 1
+name = "postrender"
+description = "Post-render effects (film grain, vignette, LUTs, blur) for ComfyUI workers: the PostRender extension and the ProPost nodes it drives"
+backend = "comfyui"
+tested_with = "2.0.0-comfyui"
+
+# The extension adds the parameters and builds the ComfyUI graph; the node pack is what runs the effects.
+# Install the same extension on your own SwarmUI: that is what puts the parameters in the UI.
+[[extensions]]
+folder = "SwarmUI-PostRender"
+repo = "https://github.com/HellerCommaA/SwarmUI-PostRender"
+commit = "9568ea739561cefc5f1709433650313c53717c05"
+
+# The extension looks for this exact folder name, so it cannot be renamed.
+[[nodes]]
+folder = "comfyui-propost"
+repo = "https://github.com/HellerCommaA/comfyui-propost"
+commit = "7ff84e8dcabe4ce42215594f6d7137d74279b1ac"

@@ -1,0 +1,15 @@
+schema_version = 1
+name = "audiolab"
+description = "The AudioLab extension on a HartsyInference worker, so generation requests that carry audio settings are honoured"
+backend = "hartsyinference"
+tested_with = "2.0.0-hartsyinference"
+
+# AudioLab uses the HartsyInference engine, so it is built on the engine the image already holds.
+# No audio engine's weights are baked in here: AudioLab fetches them on first use, so the first audio request on a
+# fresh worker downloads them. To avoid that, add [[models]] entries for the engine you use (see kit/README.md).
+# Speech-to-text text is not returned through Cloud Backends; only generated audio is.
+[[extensions]]
+folder = "SwarmUI-AudioLab"
+repo = "https://github.com/HartsyAI/SwarmUI-AudioLab"
+commit = "e98af8a509e6c02d82d6cd8d4a5fa149773c4bea"
+engine = "image"

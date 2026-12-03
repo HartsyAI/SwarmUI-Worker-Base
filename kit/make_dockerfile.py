@@ -83,7 +83,7 @@ def render(recipe: dict[str, Any], source: str, final_user: str, recipe_sha256: 
             "RUN git config --system --add safe.directory '*'",
             "COPY --from=source-info /opt/swarmui/src /opt/swarmui/src",
             "COPY --from=source-info /tmp/swarmui-git /opt/swarmui/.git",
-            "COPY --from=source-info /build/build_extension.sh /build/engine_pin.targets /build/",
+            "COPY kit/scripts/build_extension.sh kit/scripts/engine_pin.targets /build/",
             "COPY --from=source-info /tmp/info/engine /build/engine",
             "COPY kit/scripts/build_ext.sh /build/build_ext.sh",
         ]
@@ -172,8 +172,10 @@ def write_context(recipe: dict[str, Any], source: str, final_user: str, recipe_s
         shutil.rmtree(scripts)
     scripts.mkdir(parents=True)
     # Line endings forced to LF: a checkout with Windows line endings would otherwise break every script in the image.
-    # The manifest writer is the repository's newest, not the source image's: a published image can be older than this kit.
-    for script in [*sorted((KIT / "scripts").iterdir()), KIT.parent / "docker" / "write_manifest.py"]:
+    # The manifest writer and the extension build are the repository's newest, not the source image's: a published image
+    # can be older than this kit.
+    shared = [KIT.parent / "docker" / name for name in ("write_manifest.py", "build_extension.sh", "engine_pin.targets")]
+    for script in [*sorted((KIT / "scripts").iterdir()), *shared]:
         (scripts / script.name).write_bytes(script.read_bytes().replace(b"\r\n", b"\n"))
         (scripts / script.name).chmod(0o755)
     (out_dir / "Dockerfile").write_text(render(recipe, source, final_user, recipe_sha256, dotnet_sdk_image), encoding="utf-8", newline="\n")

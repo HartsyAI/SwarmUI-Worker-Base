@@ -125,6 +125,9 @@ image than this kit builds. (`pyproject.toml` alone is fine.)
 
 An extension that registers its own ComfyUI nodes from its folder lists the requirements file in `node_requirements`.
 
+An extension may have no project file of its own (many are a few `.cs` files): the build gives it the project SwarmUI would
+write for it, so it compiles the same way. An extension that does have one needs exactly one `.csproj` at its top level.
+
 ## HartsyInference engine
 
 Extensions that use the HartsyInference engine each ship their own copy, at a version that normally floats. A worker holds one:
@@ -144,8 +147,10 @@ size, the source image, and the full Python environments.
 
 | Recipe | Backend | Shows |
 |---|---|---|
-| `krea2-turbo` | hartsyinference | Models baked in: Krea 2 Turbo, for Vast Serverless, which cannot attach a volume |
+| `postrender` | comfyui | An extension and the node pack it drives: PostRender with ProPost (film grain, vignette, LUTs). Needs the same extension on your own SwarmUI |
 | `custom-nodes` | comfyui | One ComfyUI node pack for custom workflows |
+| `krea2-turbo` | hartsyinference | Models baked in: Krea 2 Turbo, for Vast Serverless, which cannot attach a volume |
+| `audiolab` | hartsyinference | An extension that uses the HartsyInference engine (`engine = "image"`). No audio weights are baked in, so the first audio request downloads them |
 
 `kit/ci/` holds the recipes this repository's own CI builds on every change. They are test fixtures, not examples to copy.
 
