@@ -25,6 +25,8 @@ SWARM_DIR = os.environ.get("SWARMUI_DIR", "/opt/swarmui")
 MANIFEST = os.environ.get("SWARMUI_BUILD_MANIFEST", "/opt/worker/build-manifest.json")
 WORKER_PYTHON = "/opt/worker/venv/bin/python"
 COMFYUI_DIR = os.path.join(SWARM_DIR, "dlbackend", "ComfyUI")
+# Where a custom image's build (kit/) leaves its recipe and the reports of what it installed.
+KIT_INFO = os.environ.get("SWARMUI_KIT_INFO", "/opt/worker/kit-info")
 # OS packages worth a line in the manifest. They come from the distribution's repositories at build
 # time, so unlike everything else here their versions are recorded rather than pinned.
 OS_PACKAGES = ("python3", "aspnetcore-runtime-8.0", "ffmpeg", "git", "tini", "libgl1", "libglib2.0-0t64", "ca-certificates")
@@ -59,6 +61,23 @@ def extensions() -> list[dict[str, Any]]:
     return found
 
 
+def custom_content(info_dir: str = KIT_INFO) -> dict[str, Any]:
+    """What a custom image's build recorded: its recipe, each ComfyUI node pack it installed, and each model it baked."""
+    found: dict[str, Any] = {}
+    recipe = os.path.join(info_dir, "recipe.json")
+    if os.path.isfile(recipe):
+        with open(recipe, encoding="utf-8") as f:
+            found["recipe"] = json.load(f)
+    for kind in ("nodes", "models"):
+        items = []
+        for path in sorted(glob.glob(os.path.join(info_dir, kind, "*.json"))):
+            with open(path, encoding="utf-8") as f:
+                items.append(json.load(f))
+        if items:
+            found[kind] = items
+    return found
+
+
 def collect() -> dict[str, Any]:
     """Everything read from the image itself, so it is true of the image and not of what the build was asked for."""
     comfy_env = freeze(os.path.join(COMFYUI_DIR, "venv", "bin", "python"))
@@ -69,7 +88,9 @@ def collect() -> dict[str, Any]:
         name, _, version = line.partition("=")
         if version:
             packages[name] = version
+    custom = custom_content()
     return {
+        **({"custom": custom} if custom else {}),
         "python": platform.python_version(),
         "os_packages": packages,
         "swarmui_commit": commit(SWARM_DIR),
@@ -98,7 +119,9 @@ def update(previous: Optional[dict[str, Any]], collected: dict[str, Any], provid
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--provider", required=True, help="Which image this build makes: base, runpod, vast, ...")
+    parser.add_argument("--provider", required=True,
+                        help="Which image this build makes: base, runpod, vast, ... 'same' keeps the image's provider "
+                             "(a custom image is still its source's provider)")
     parser.add_argument("--version", default="")
     parser.add_argument("--revision", default="")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -114,12 +137,17 @@ def main() -> None:
     if os.path.isfile(MANIFEST):
         with open(MANIFEST, encoding="utf-8") as f:
             previous = json.load(f)
+    provider = args.provider
+    if provider == "same":
+        provider = (previous or {}).get("provider", "")
+        if not provider:
+            parser.error("--provider same needs an image that already has a build manifest")
     built = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    manifest = update(previous, collect(), args.provider, args.version, args.revision, facts, built)
+    manifest = update(previous, collect(), provider, args.version, args.revision, facts, built)
     with open(MANIFEST, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
         f.write("\n")
-    print(f"Wrote {MANIFEST}: provider {args.provider}, {len(manifest['layers'])} layer(s), "
+    print(f"Wrote {MANIFEST}: provider {provider}, {len(manifest['layers'])} layer(s), "
           f"{len(manifest['extensions'])} extension(s)")
 
 

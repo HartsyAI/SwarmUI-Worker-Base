@@ -1,0 +1,164 @@
+name: Custom image
+
+# Builds a worker image with your own extensions, ComfyUI node packs and models from a recipe in kit/recipes/, on top of a
+# published RunPod or Vast worker image, and pushes it to YOUR Docker Hub account. Run it by hand: Actions, "Custom
+# image", Run workflow. It never runs for a pull request, so nobody else's code can reach your Docker Hub secrets.
+#
+# Needs two repository secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a token that can push). See kit/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipe:
+        description: The recipe's name, from kit/recipes/ (without .toml)
+        required: true
+      source_image:
+        description: The published worker image to build on, for example kalebbroo/swarmui-worker-runpod:2.0.0-comfyui
+        required: true
+      target_tag:
+        description: The tag to push, in your account, for example yourname/swarmui-worker-runpod:my-image
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-image-${{ inputs.target_tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RECIPE: ${{ inputs.recipe }}
+      SOURCE_IMAGE: ${{ inputs.source_image }}
+      TARGET_TAG: ${{ inputs.target_tag }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      HAVE_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Check the inputs
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ "$HAVE_TOKEN" != true ]; then
+            echo "::error::Add the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN first (kit/README.md explains how)."
+            exit 1
+          fi
+          if ! [[ "$RECIPE" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || [ ! -f "kit/recipes/$RECIPE.toml" ]; then
+            echo "::error::'$RECIPE' is not a recipe in kit/recipes/."
+            exit 1
+          fi
+          if ! [[ "$SOURCE_IMAGE" =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::The source image is a Docker Hub image with a tag, like kalebbroo/swarmui-worker-runpod:2.0.0-comfyui."
+            exit 1
+          fi
+          if ! [[ "$TARGET_TAG" =~ ^$DOCKERHUB_USERNAME/[a-z0-9][a-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::The target tag must be in your own Docker Hub account ($DOCKERHUB_USERNAME/<name>:<tag>)."
+            exit 1
+          fi
+
+      - name: Validate the recipe and its sources
+        run: |
+          python kit/recipe.py "kit/recipes/$RECIPE.toml"
+          python kit/check_sources.py "kit/recipes/$RECIPE.toml" --no-models
+
+      # The image is pinned by digest, so the build is on exactly the worker that was looked at here.
+      - name: Resolve the source image
+        id: source
+        run: |
+          info="$(skopeo inspect --override-os linux --override-arch amd64 "docker://docker.io/$SOURCE_IMAGE")"
+          digest="$(jq -r .Digest <<< "$info")"
+          provider="$(jq -r '.Labels["ai.hartsy.swarmui.provider"] // ""' <<< "$info")"
+          user="$(jq -r '.Labels["ai.hartsy.swarmui.user"] // ""' <<< "$info")"
+          backend="$(jq -r '.Labels["ai.hartsy.swarmui.backend"] // ""' <<< "$info")"
+          if [ "$provider" != runpod ] && [ "$provider" != vast ]; then
+            echo "::error::$SOURCE_IMAGE is not a RunPod or Vast worker image (its provider label is '$provider'). Build on kalebbroo/swarmui-worker-runpod or kalebbroo/swarmui-worker-vast."
+            exit 1
+          fi
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { [ "$user" != swarm ] && [ "$user" != root ]; }; then
+            echo "::error::Could not read the digest ('$digest') or user ('$user') of $SOURCE_IMAGE."
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "user=$user" >> "$GITHUB_OUTPUT"
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
+          echo "Building on ${SOURCE_IMAGE%%:*}@$digest ($provider, backend $backend, ends as $user)"
+
+      # A tag that has been pushed is not replaced: whoever pulled it would be running something different.
+      - name: Refuse to replace an existing tag
+        run: |
+          if skopeo inspect --override-os linux --override-arch amd64 "docker://docker.io/$TARGET_TAG" > /dev/null 2> inspect.err; then
+            echo "::error::$TARGET_TAG already exists. Pick a new tag (add a number or a date)."
+            exit 1
+          elif ! grep -qi "manifest unknown" inspect.err; then
+            echo "::error::Could not tell whether $TARGET_TAG exists: $(cat inspect.err)"
+            exit 1
+          fi
+
+      - name: Generate the build folder
+        env:
+          SOURCE_DIGEST: ${{ steps.source.outputs.digest }}
+          SOURCE_USER: ${{ steps.source.outputs.user }}
+        run: |
+          python kit/make_dockerfile.py "kit/recipes/$RECIPE.toml" \
+            --source "${SOURCE_IMAGE%%:*}@$SOURCE_DIGEST" --final-user "$SOURCE_USER" --out build
+          cat build/Dockerfile
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+                      /usr/local/share/powershell /usr/share/swift /opt/hostedtoolcache
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: build
+          load: true
+          tags: swarmui-custom:ci
+          build-args: |
+            VERSION=${{ inputs.target_tag }}
+            REVISION=${{ github.sha }}
+
+      # The provider's startup, ports, healthcheck, user and labels must have come through unchanged.
+      - name: Check it is still its source's worker
+        env:
+          SOURCE_DIGEST: ${{ steps.source.outputs.digest }}
+        run: |
+          docker pull "docker.io/${SOURCE_IMAGE%%:*}@$SOURCE_DIGEST"
+          python kit/verify_image.py swarmui-custom:ci "${SOURCE_IMAGE%%:*}@$SOURCE_DIGEST" --recipe "$RECIPE"
+
+      # CPU only: the runner has no GPU, so this proves the worker starts, every backend and extension is there, and the
+      # auth gateway holds. A real generation is yours to try once the image is up.
+      - name: Smoke test (CPU)
+        env:
+          SOURCE_BACKEND: ${{ steps.source.outputs.backend }}
+        run: bash tests/smoke/smoke.sh swarmui-custom:ci "$SOURCE_BACKEND" "$(cat build/expected-backends)"
+
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: smoke-custom
+          path: smoke-*.log
+          if-no-files-found: ignore
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Pushes the exact image the checks above just passed.
+      - name: Push
+        run: |
+          docker tag swarmui-custom:ci "$TARGET_TAG"
+          docker push "$TARGET_TAG"
+          echo "Pushed \`$TARGET_TAG\` (recipe \`$RECIPE\`, built on \`$SOURCE_IMAGE\`)." >> "$GITHUB_STEP_SUMMARY"

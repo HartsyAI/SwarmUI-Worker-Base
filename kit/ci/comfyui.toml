@@ -1,0 +1,24 @@
+schema_version = 1
+name = "comfyui"
+description = "CI: an extension, a ComfyUI node pack, a baked file and a Data file on a ComfyUI worker."
+backend = "comfyui"
+
+[[extensions]]
+folder = "SwarmUI-ModelBrowser"
+repo = "https://github.com/HartsyAI/SwarmUI-ModelBrowser"
+commit = "f4c11a0623f0b6f8fedb618824cff80a4f391bf1"
+
+[[nodes]]
+folder = "ComfyUI-KJNodes"
+repo = "https://github.com/kijai/ComfyUI-KJNodes"
+commit = "a3e7a0ed74d89feaad635d11701a1901b74a0654"
+
+# Any file does for a download test: this repository's own license, at a fixed commit.
+[[models]]
+path = "Stable-Diffusion/ci-fixture.txt"
+sha256 = "c168250e2e213914b02180810b6df040e55d14b1c2221d5f205fdfdb8087d3f8"
+url = "https://raw.githubusercontent.com/HartsyAI/SwarmUI-Worker-Base/898e8d9/LICENSE"
+
+[[files]]
+path = "Extensions/ci/note.txt"
+content = "written by the kit's CI recipe\n"
