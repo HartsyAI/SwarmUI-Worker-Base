@@ -335,6 +335,10 @@ def test_settings_turn_off_the_update_check_and_set_the_model_root(tmp_path):
     assert "IsInstalled: true\n" in text
     assert "Maintenance:\n\tCheckForUpdates: false\n" in text
     assert "Paths:\n\tModelRoot: /models\n" in text
+    assert "Metadata:" not in text
+    write_settings(str(tmp_path), "/shadow", True)
+    text = (tmp_path / "Data" / "Settings.fds").read_text(encoding="utf-8")
+    assert "Metadata:\n\tImageMetadataIncludeModelHash: false\n\tEditMetadataWriteJSON: true\n" in text
     write_settings(str(tmp_path), "")
     assert "ModelRoot" not in (tmp_path / "Data" / "Settings.fds").read_text(encoding="utf-8")
 

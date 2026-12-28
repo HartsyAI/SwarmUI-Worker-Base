@@ -46,7 +46,7 @@ def child_env(env: Mapping[str, str]) -> dict[str, str]:
     return child
 
 
-def write_settings(swarm_dir: str, model_root: str) -> None:
+def write_settings(swarm_dir: str, model_root: str, shadow_models: bool = False) -> None:
     """Writes the worker's Data/Settings.fds.
 
     Only the keys the worker owns are written. SwarmUI fills every other setting with its defaults on
@@ -59,6 +59,9 @@ def write_settings(swarm_dir: str, model_root: str) -> None:
     lines = ["IsInstalled: true", "LaunchMode: none", "Maintenance:", "\tCheckForUpdates: false"]
     if model_root:
         lines += ["Paths:", f"\tModelRoot: {model_root}"]
+        if shadow_models:
+            # Hashing and rewriting a linked checkpoint can copy the whole file on every cold start.
+            lines += ["Metadata:", "\tImageMetadataIncludeModelHash: false", "\tEditMetadataWriteJSON: true"]
     with open(os.path.join(data_dir, "Settings.fds"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
