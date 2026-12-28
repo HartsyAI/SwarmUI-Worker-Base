@@ -35,7 +35,8 @@ def comfyui(prewarm: bool) -> dict[str, Any]:
         "FrontendVersion": "None",
         "EnablePreviews": True,
         "GPU_ID": 0,
-        "OverQueue": 1,
+        # Swarm mirrors 1 + OverQueue as available generation slots.
+        "OverQueue": 0,
         "AutoRestart": True,
     }}
 
@@ -52,7 +53,7 @@ def hartsyinference(prewarm: bool) -> dict[str, Any]:
         "ComputeBackend": "cpu" if prewarm else "cuda",
         "GPU_ID": 0,
         "LowVram": "Auto",
-        "OverQueue": 1,
+        "OverQueue": 0,
         "Previews": True,
         "AutoUpdate": False,
     }}

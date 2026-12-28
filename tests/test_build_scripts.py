@@ -23,6 +23,13 @@ prewarm = load("prewarm")
 
 # ── backends.py ──────────────────────────────────────────────────────────────
 
+@pytest.mark.parametrize("backend", ["comfyui", "hartsyinference"])
+@pytest.mark.parametrize("prewarm", [True, False])
+def test_single_gpu_advertises_one_execution_slot(backend, prewarm):
+    lines = backends.render(backend, prewarm=prewarm).splitlines()
+    assert [line.strip() for line in lines if "OverQueue:" in line] == ["OverQueue: 0"]
+
+
 def test_comfyui_backend_runs_on_cpu_only_for_the_prewarm_boot():
     assert "\t\tExtraArgs: --cpu\n" in backends.render("comfyui", prewarm=True)
     text = backends.render("comfyui", prewarm=False)
