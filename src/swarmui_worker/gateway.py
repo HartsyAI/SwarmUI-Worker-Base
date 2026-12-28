@@ -32,6 +32,7 @@ from . import logs
 log = logging.getLogger("swarmui_worker.gateway")
 
 COOKIE_NAME = "swarmui_worker_token"
+WS_HEARTBEAT_SECONDS = 20.0
 URL_LOGIN_PARAM = "worker_token"
 
 # Never forwarded upstream: hop-by-hop headers, plus our own credentials (SwarmUI never needs them and
@@ -233,7 +234,9 @@ class Gateway:
 
     async def _proxy_websocket(self, request: web.Request) -> web.StreamResponse:
         assert self._client is not None
-        client_ws = web.WebSocketResponse(max_msg_size=0, autoping=True)
+        # Model loading can be silent for minutes. Protocol pings keep the provider proxy
+        # alive without inventing generation progress or counting as GPU activity.
+        client_ws = web.WebSocketResponse(max_msg_size=0, autoping=True, heartbeat=WS_HEARTBEAT_SECONDS)
         token = self._token
         # Tracked before the handshake, so a token rotation during it still closes this socket.
         self._sockets.add(client_ws)
