@@ -1,5 +1,7 @@
 # SwarmUI Worker Base
 
+The HartsyInference image includes verified cuDNN 9.21 builds for CUDA 12 and 13 on Linux x86-64. The supervisor selects the build matching the host driver before starting SwarmUI. Other driver majors retain engine discovery. The image includes xz for fallback NVIDIA archive extraction. The gateway sends WebSocket control pings during quiet model loads. Lease deadlines still apply.
+
 A provider-neutral Docker image that runs [SwarmUI](https://github.com/mcmonkeyprojects/SwarmUI) as a secure, self-releasing cloud GPU worker. It is the foundation for Hartsy's provider workers:
 
 | Image | Provider | Repo |

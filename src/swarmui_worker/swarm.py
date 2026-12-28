@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
 import os
 import time
@@ -24,9 +25,25 @@ class SwarmStartError(RuntimeError):
     """SwarmUI failed to start or never answered."""
 
 
+def _driver_major() -> int:
+    """Match HartsyInference's cuDriverGetVersion guard, including on newer hosts running a CUDA 12 image."""
+    version = ctypes.c_int()
+    try:
+        if ctypes.CDLL("libcuda.so.1").cuDriverGetVersion(ctypes.byref(version)) == 0:
+            return version.value // 1000
+    except (OSError, AttributeError):
+        pass
+    return 0
+
+
 def child_env(env: Mapping[str, str]) -> dict[str, str]:
     """The environment SwarmUI runs with. SwarmUI, ComfyUI and custom nodes never need the worker's credentials."""
-    return {k: v for k, v in env.items() if k not in _PRIVATE_ENV}
+    child = {k: v for k, v in env.items() if k not in _PRIVATE_ENV}
+    if os.path.isdir("/opt/cudnn"):
+        directory = f"/opt/cudnn/cuda{_driver_major()}/lib"
+        if os.path.isfile(os.path.join(directory, "libcudnn.so.9")):
+            child["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [directory, child.get("LD_LIBRARY_PATH")]))
+    return child
 
 
 def write_settings(swarm_dir: str, model_root: str) -> None:

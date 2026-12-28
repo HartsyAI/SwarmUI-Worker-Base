@@ -139,6 +139,20 @@ def test_starting_returns_503():
     run(body())
 
 
+def test_idle_websocket_receives_control_ping_then_relays_text(monkeypatch):
+    monkeypatch.setattr("swarmui_worker.gateway.WS_HEARTBEAT_SECONDS", 0.5)
+
+    async def body():
+        async with Harness() as h, aiohttp.ClientSession() as c:
+            async with c.ws_connect(h.base + "/API/ws", headers={"Authorization": f"Bearer {TOKEN}"}, autoping=False) as ws:
+                ping = await ws.receive(timeout=4)
+                assert ping.type == aiohttp.WSMsgType.PING
+                await ws.pong(ping.data)
+                await ws.send_str("ready")
+                assert (await ws.receive(timeout=4)).data == "echo:ready"
+    run(body())
+
+
 def test_websocket_requires_token_and_proxies():
     async def body():
         async with Harness() as h, aiohttp.ClientSession() as c:

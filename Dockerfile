@@ -85,10 +85,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       aspnetcore-runtime-8.0 ca-certificates curl git ffmpeg libgl1 libglib2.0-0 \
-      python3 python3-venv python3-pip tini \
+      python3 python3-venv python3-pip tini xz-utils \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system --add safe.directory '*' \
  && useradd --no-create-home --home-dir /opt/swarmui/home --uid 10001 --shell /usr/sbin/nologin swarm
+
+COPY docker/install_cudnn.sh /build/install_cudnn.sh
+RUN if [ "$BACKEND" = "hartsyinference" ]; then bash /build/install_cudnn.sh; fi
 
 COPY --from=swarm-build --chown=swarm:swarm /opt/swarmui /opt/swarmui
 
