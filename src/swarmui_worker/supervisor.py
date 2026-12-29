@@ -147,7 +147,7 @@ class Supervisor:
         model_root, self._model_state = await asyncio.to_thread(
             prepare_model_root, self.config.model_root, self.config.shadow_models, self.config.shadow_root,
             os.path.join(self.config.swarm_dir, "Models"), self.config.volume_path, self.config.volume_mounts)
-        if self.config.model_cache_root:
+        if self.config.model_cache_root or self.config.model_source_url:
             if model_root:
                 self._original_models = self._model_state.root
             else:
@@ -222,9 +222,10 @@ class Supervisor:
         if self._lease_active:
             raise RuntimeError("A lease is already active on this worker")
         token = self.config.token or generate_token()
-        if self.config.model_cache_root:
+        if self.config.model_cache_root or self.config.model_source_url:
             self.gateway.preparation = ModelPreparation(self.config.model_cache_root, self.config.shadow_root,
-                                                        self._original_models, self.api, self.config.prepare_timeout)
+                                                        self._original_models, self.api, self.config.prepare_timeout,
+                                                        self.config.model_source_url)
         await self.gateway.set_token(token)
         self._lease_number += 1
         self._lease_active = True

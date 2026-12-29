@@ -17,7 +17,7 @@ log = logging.getLogger("swarmui_worker.swarm")
 swarm_log = logging.getLogger("swarmui")
 
 # Credentials in the worker's environment that are kept from SwarmUI and everything it starts.
-_PRIVATE_ENV = {TRANSPORT_KEY, "RUNPOD_API_KEY", "RUNPOD_AI_API_KEY", "CONTAINER_API_KEY",
+_PRIVATE_ENV = {TRANSPORT_KEY, "SWARMUI_MODEL_SOURCE_URL", "RUNPOD_API_KEY", "RUNPOD_AI_API_KEY", "CONTAINER_API_KEY",
                 "JUPYTER_PASSWORD"}
 
 

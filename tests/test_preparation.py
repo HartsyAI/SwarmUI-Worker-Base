@@ -7,15 +7,17 @@ import hashlib
 import os
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from swarmui_worker import preparation
 from swarmui_worker.config import ConfigError, WorkerConfig
-from swarmui_worker.gateway import PREPARE_PATH
+from swarmui_worker.gateway import CANCEL_PATH, PREPARE_PATH
 from swarmui_worker.idle import REASON_IDLE, REASON_MAX_LIFETIME
 from swarmui_worker.models import build_shadow_tree
 from swarmui_worker.preparation import ModelPreparation, parse_request
 from swarmui_worker.supervisor import Supervisor
+from swarmui_worker.swarm import child_env
 
 
 class Swarm:
@@ -73,7 +75,7 @@ def worker(tmp_path):
 async def finish(worker, body):
     response = worker.submit(body)
     if response["state"] == "pending":
-        await asyncio.wait_for(worker.jobs[body["id"]].task, 3)
+        await asyncio.wait_for(worker.jobs[hashlib.sha256(body["id"].encode()).digest()].task, 5)
         response = worker.submit(body)
     return response
 
@@ -113,6 +115,110 @@ def test_rejects_invalid_request(body):
 def test_opt_in_requires_private_tree_and_lease(env):
     with pytest.raises(ConfigError):
         WorkerConfig.from_env({"SWARMUI_MODEL_CACHE_ROOT": "/volume/cache", **env})
+
+
+@pytest.mark.parametrize("url", [
+    "http://store.example", "https://", "https://user:password@store.example", "https://store.example/path",
+    "https://store.example?token=secret", "https://store.example/#anchor", "https://store.example:wrong",
+    "https://store.example:0", "https://store.example:65536", "https://store.example\\other", "https://two hosts",
+])
+def test_source_must_be_an_https_origin(url):
+    with pytest.raises(ConfigError) as ex:
+        WorkerConfig.from_env({"SWARMUI_MODEL_SOURCE_URL": url})
+    assert url not in str(ex.value)
+
+
+def test_source_is_an_alternative_to_a_mount_and_not_passed_to_swarm(monkeypatch):
+    monkeypatch.setenv("SWARMUI_MODEL_SOURCE_URL", "https://storage.example:8443/")
+    config = WorkerConfig.from_env()
+    assert config.model_source_url == "https://storage.example:8443"
+    assert "SWARMUI_MODEL_SOURCE_URL" not in child_env(os.environ)
+    monkeypatch.setenv("SWARMUI_MODEL_CACHE_ROOT", "/volume/cache")
+    with pytest.raises(ConfigError):
+        WorkerConfig.from_env()
+
+
+def test_source_waits_for_authorization_verifies_and_fetches_each_digest_once(worker):
+    key = "a" * 32
+    calls = []
+    data = b"abc" * 1500000
+    item = model(data=data)
+
+    async def serve(request):
+        assert request.path == "/api/placements/cache/content/" + item["sha256"]
+        assert request.headers["X-Preparation-Id"] == key and request.headers["Accept-Encoding"] == "identity"
+        assert "Authorization" not in request.headers
+        calls.append(request.path)
+        if len(calls) < 3:
+            return web.Response(status=404 if len(calls) == 1 else 409)
+        return web.Response(body=data)
+
+    async def body():
+        app = web.Application()
+        app.router.add_get("/{tail:.*}", serve)
+        async with TestServer(app) as server:
+            # The loopback test server only substitutes transport. Production config requires HTTPS.
+            worker.source_url = str(server.make_url("")).rstrip("/")
+            worker.cache = None
+            request = manifest(item, item | {"name": "another.safetensors"}, key=key)
+            assert await finish(worker, request) == {"state": "ready"}
+            assert worker.submit(request) == {"state": "ready"}
+            assert key not in repr(worker.jobs) and len(calls) == 3
+            assert (worker.root / "Lora/style.safetensors").read_bytes() == data
+            assert (worker.root / "Lora/another.safetensors").read_bytes() == data
+            await worker.close()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("status,data,error", [
+    (302, b"", "source_refused"), (401, b"", "source_refused"), (200, b"abcd", "size_mismatch"),
+    (200, b"bad", "hash_mismatch"), (200, None, "size_mismatch"),
+])
+def test_source_rejects_redirect_refusal_missing_length_and_bad_bytes(worker, status, data, error):
+    called = []
+
+    async def serve(request):
+        called.append(request.path)
+        if data is None:
+            response = web.StreamResponse()
+            response.enable_chunked_encoding()
+            await response.prepare(request)
+            await response.write(b"abc")
+            return response
+        return web.Response(status=status, body=data, headers={"Location": "/must-not-follow"})
+
+    async def body():
+        app = web.Application()
+        app.router.add_get("/{tail:.*}", serve)
+        async with TestServer(app) as server:
+            worker.source_url = str(server.make_url("")).rstrip("/")
+            assert await finish(worker, manifest()) == {"state": "failed", "error": error}
+            assert not list(worker.root.iterdir()) and len(called) == 1
+            await worker.close()
+    asyncio.run(body())
+
+
+def test_source_pending_respects_deadline_and_cancellation(worker):
+    called = asyncio.Event()
+
+    async def serve(request):
+        called.set()
+        return web.Response(status=409)
+
+    async def body():
+        app = web.Application()
+        app.router.add_get("/{tail:.*}", serve)
+        async with TestServer(app) as server:
+            worker.source_url = str(server.make_url("")).rstrip("/")
+            request = manifest()
+            worker.submit(request)
+            await asyncio.wait_for(called.wait(), 3)
+            assert worker.cancel(request["id"])["error"] == "cancelled"
+            worker.timeout = .1
+            assert (await finish(worker, manifest(key="b" * 32)))["error"] == "timeout"
+            await worker.close()
+            assert not list(worker.root.iterdir())
+    asyncio.run(body())
 
 
 def test_whole_set_waits_for_last_file_and_survives_volume_expiry(worker):
@@ -194,7 +300,7 @@ def test_cancelling_another_request_never_unlinks_a_ready_model(worker):
         assert worker.submit(later)["state"] == "pending"
         await asyncio.sleep(.05)
         assert worker.cancel(later["id"])["error"] == "cancelled"
-        await worker.jobs[later["id"]].task
+        await worker.jobs[hashlib.sha256(later["id"].encode()).digest()].task
         assert worker.cancel(ready["id"]) == {"state": "ready"}
         assert (worker.root / "Lora/style.safetensors").read_bytes() == b"abc"
         await worker.close()
@@ -212,6 +318,50 @@ def test_existing_link_is_verified_never_replaced_or_removed(worker):
         assert (await finish(worker, manifest(model(data=b"xyz"), key="c" * 32)))["error"] == "hash_mismatch"
         await worker.close()
         assert not worker.api.unloaded and linked.is_symlink() and linked.read_bytes() == b"abc"
+    asyncio.run(body())
+
+
+def test_unique_checkpoint_alias_is_verified_once_until_contents_change(worker, monkeypatch):
+    verified = []
+    verify = preparation._verify
+
+    def counted(*args):
+        verified.append(args[0])
+        return verify(*args)
+
+    async def body():
+        path = worker.original / "diffusion_models/checkpoint.safetensors"
+        path.parent.mkdir()
+        path.write_bytes(b"abc")
+        build_shadow_tree(str(worker.original), str(worker.root))
+        monkeypatch.setattr(preparation, "_verify", counted)
+        item = model("Stable-Diffusion", path.name)
+        assert await finish(worker, manifest(item)) == {"state": "ready"}
+        assert await finish(worker, manifest(item, key="b" * 32)) == {"state": "ready"}
+        assert verified == [path]
+        assert not (worker.root / "Stable-Diffusion" / path.name).exists()
+        # Replacing a file with one of the same size and modification time must invalidate verification.
+        replacement = path.parent / "updated"
+        replacement.write_bytes(b"xyz")
+        os.utime(replacement, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+        replacement.replace(path)
+        assert (await finish(worker, manifest(item, key="c" * 32)))["error"] == "hash_mismatch"
+        assert verified == [path, path]
+        (worker.root / "Stable-Diffusion").mkdir()
+        (worker.root / "Stable-Diffusion" / path.name).write_bytes(b"abc")
+        assert (await finish(worker, manifest(item, key="d" * 32)))["error"] == "model_conflict"
+        await worker.close()
+        assert not worker._verified
+    asyncio.run(body())
+
+
+def test_warm_prepared_file_needs_no_second_read(worker, monkeypatch):
+    async def body():
+        (worker.cache / model()["sha256"]).write_bytes(b"abc")
+        assert await finish(worker, manifest()) == {"state": "ready"}
+        monkeypatch.setattr(preparation, "_verify", lambda *args: pytest.fail("unexpected second read"))
+        assert await finish(worker, manifest(key="b" * 32)) == {"state": "ready"}
+        await worker.close()
     asyncio.run(body())
 
 
@@ -284,7 +434,9 @@ def test_cancel_during_refresh_removes_file_and_refreshes_for_next_lease(worker)
     asyncio.run(body())
 
 
-def test_gateway_is_lease_bound_and_cancels_missing_file_on_delete(worker, tmp_path):
+def test_gateway_is_lease_bound_and_cancels_missing_file(worker, tmp_path, caplog):
+    caplog.set_level("DEBUG", logger="swarmui_worker.gateway")
+
     async def body():
         config = WorkerConfig.from_env({"SWARMUI_MODEL_CACHE_ROOT": str(worker.cache),
                                         "SWARMUI_SHADOW_ROOT": str(worker.root), "SWARMUI_DIR": str(tmp_path)})
@@ -302,8 +454,10 @@ def test_gateway_is_lease_bound_and_cancels_missing_file_on_delete(worker, tmp_p
             for _ in range(2):
                 response = await client.post(PREPARE_PATH, headers=auth, json=request)
                 assert response.status == 200 and await response.json() == {"state": "pending"}
-            deleted = await client.delete(PREPARE_PATH + "/" + request["id"], headers=auth)
-            assert (await deleted.json())["error"] == "cancelled"
+            assert (await client.post(CANCEL_PATH, json={"id": request["id"]})).status == 401
+            assert (await client.post(CANCEL_PATH, headers=auth, json={})).status == 400
+            cancelled = await client.post(CANCEL_PATH, headers=auth, json={"id": request["id"]})
+            assert (await cancelled.json())["error"] == "cancelled"
             assert (await (await client.post(PREPARE_PATH, headers=auth, json=request)).json())["state"] == "failed"
             await sup.end_lease()
             second = await sup.begin_lease()
@@ -316,6 +470,7 @@ def test_gateway_is_lease_bound_and_cancels_missing_file_on_delete(worker, tmp_p
             await sup.end_lease()
             assert not list(worker.root.rglob("*.safetensors")) and not sup.retired
     asyncio.run(body())
+    assert "a" * 32 not in caplog.text
 
 
 def test_preparation_freezes_idle_but_not_lease_cap(worker, monkeypatch):

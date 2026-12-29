@@ -6,6 +6,7 @@ import os
 import secrets
 from dataclasses import dataclass, field
 from typing import Mapping, Optional
+from urllib.parse import urlsplit
 
 from . import logs
 from .startup import ConfigError, StartupConfig, TRANSPORT_KEY, volume_mounts
@@ -69,6 +70,21 @@ def generate_token() -> str:
     return secrets.token_urlsafe(48)
 
 
+def _source_origin(value: str) -> str:
+    """An operator-supplied HTTPS origin. Never accept credentials or a URL from a model request."""
+    if not value:
+        return ""
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.hostname and parsed.port != 0 and parsed.path in ("", "/")
+                and value.isascii() and value.isprintable() and not parsed.netloc.endswith(":")
+                and not any(char in value for char in " ?#@%\\")):
+            return value.removesuffix("/")
+    except ValueError:
+        pass
+    raise ConfigError("SWARMUI_MODEL_SOURCE_URL must be an HTTPS origin without credentials, a path or a query")
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
     """Everything the supervisor needs, read once at startup."""
@@ -98,6 +114,8 @@ class WorkerConfig:
     """Where the private model tree is built."""
     model_cache_root: str
     """Optional read-only directory of staged files addressed by SHA-256. Serverless leases only."""
+    model_source_url: str = field(repr=False)
+    """Alternative HTTPS origin serving staged files by digest."""
     prepare_timeout: int
     """Maximum wall time to wait for, copy and register a requested set of files."""
     idle_seconds: float
@@ -143,10 +161,13 @@ class WorkerConfig:
         shadow_models = _get_bool(env, "SWARMUI_SHADOW_MODELS", True)
         shadow_root = env.get("SWARMUI_SHADOW_ROOT", "/tmp/swarmui-models")
         cache_root = env.get("SWARMUI_MODEL_CACHE_ROOT", "").strip()
-        if cache_root:
+        source_url = _source_origin(env.get("SWARMUI_MODEL_SOURCE_URL", "").strip())
+        if cache_root and source_url:
+            raise ConfigError("Choose only one of SWARMUI_MODEL_CACHE_ROOT and SWARMUI_MODEL_SOURCE_URL")
+        if cache_root or source_url:
             if startup.worker_token or not shadow_models:
-                raise ConfigError("SWARMUI_MODEL_CACHE_ROOT requires serverless leases and SWARMUI_SHADOW_MODELS")
-            if not os.path.isabs(cache_root):
+                raise ConfigError("Model preparation requires serverless leases and SWARMUI_SHADOW_MODELS")
+            if cache_root and not os.path.isabs(cache_root):
                 raise ConfigError("SWARMUI_MODEL_CACHE_ROOT must be absolute")
             # The shadow tree is recreated even when no Models directory exists yet. Never let
             # that fallback wipe a rejected model root or any part of a shared mount.
@@ -175,6 +196,7 @@ class WorkerConfig:
             shadow_models=shadow_models,
             shadow_root=shadow_root,
             model_cache_root=cache_root,
+            model_source_url=source_url,
             prepare_timeout=_get_int(env, "SWARMUI_PREPARE_TIMEOUT", 600, 15, 3600),
             idle_seconds=_get_float(env, "SWARMUI_IDLE_SECONDS", 120.0, 5.0),
             startup_grace_seconds=_get_float(env, "SWARMUI_STARTUP_GRACE_SECONDS", 600.0, 5.0),
