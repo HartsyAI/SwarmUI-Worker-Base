@@ -138,6 +138,8 @@ class WorkerConfig:
         if swarm_port == startup.public_port:
             raise ConfigError(f"SWARMUI_INTERNAL_PORT and the {TRANSPORT_KEY} public_port must differ")
         swarm_dir = env.get("SWARMUI_DIR", "/opt/swarmui")
+        model_root = env.get("SWARMUI_MODEL_ROOT", "").strip()
+        mounts = volume_mounts(env)
         shadow_models = _get_bool(env, "SWARMUI_SHADOW_MODELS", True)
         shadow_root = env.get("SWARMUI_SHADOW_ROOT", "/tmp/swarmui-models")
         cache_root = env.get("SWARMUI_MODEL_CACHE_ROOT", "").strip()
@@ -146,9 +148,14 @@ class WorkerConfig:
                 raise ConfigError("SWARMUI_MODEL_CACHE_ROOT requires serverless leases and SWARMUI_SHADOW_MODELS")
             if not os.path.isabs(cache_root):
                 raise ConfigError("SWARMUI_MODEL_CACHE_ROOT must be absolute")
-            roots = (os.path.realpath(cache_root), os.path.realpath(shadow_root))
-            if os.path.commonpath(roots) in roots:
-                raise ConfigError("SWARMUI_MODEL_CACHE_ROOT and SWARMUI_SHADOW_ROOT must not overlap")
+            # The shadow tree is recreated even when no Models directory exists yet. Never let
+            # that fallback wipe a rejected model root or any part of a shared mount.
+            shadow = os.path.realpath(shadow_root)
+            for path in (cache_root, model_root, startup.volume_path, *mounts):
+                if path:
+                    source = os.path.realpath(path)
+                    if os.path.commonpath((source, shadow)) in (source, shadow):
+                        raise ConfigError("SWARMUI_SHADOW_ROOT must be separate from model storage and the cache")
         tls_cert = env.get("SWARMUI_TLS_CERT", "").strip()
         tls_key = env.get("SWARMUI_TLS_KEY", "").strip()
         if bool(tls_cert) != bool(tls_key):
@@ -162,9 +169,9 @@ class WorkerConfig:
             public_host=env.get("SWARMUI_PUBLIC_HOST", "0.0.0.0"),
             public_port=startup.public_port,
             token=startup.worker_token,
-            model_root=env.get("SWARMUI_MODEL_ROOT", "").strip(),
+            model_root=model_root,
             volume_path=startup.volume_path or "",
-            volume_mounts=volume_mounts(env),
+            volume_mounts=mounts,
             shadow_models=shadow_models,
             shadow_root=shadow_root,
             model_cache_root=cache_root,

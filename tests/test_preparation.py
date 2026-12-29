@@ -106,6 +106,9 @@ def test_rejects_invalid_request(body):
     {"SWARMUI_MODEL_CACHE_ROOT": "relative"}, {"SWARMUI_SHADOW_MODELS": "false"},
     {"SWARMUI_WORKER_CONFIG": '{"worker_token":"' + "t" * 48 + '"}'}, {"SWARMUI_SHADOW_ROOT": "/volume"},
     {"SWARMUI_SHADOW_ROOT": "/volume/cache/Models"}, {"SWARMUI_PREPARE_TIMEOUT": "0"},
+    {"SWARMUI_SHADOW_ROOT": "/models", "SWARMUI_MODEL_ROOT": "/models"},
+    {"SWARMUI_SHADOW_ROOT": "/shared/private", "SWARMUI_VOLUME_MOUNTS": "/shared"},
+    {"SWARMUI_SHADOW_ROOT": "/shared", "SWARMUI_WORKER_CONFIG": '{"volume_path": "/shared/models"}'},
 ])
 def test_opt_in_requires_private_tree_and_lease(env):
     with pytest.raises(ConfigError):

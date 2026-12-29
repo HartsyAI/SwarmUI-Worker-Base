@@ -259,7 +259,8 @@ class ModelPreparation:
     def _remove(self, model: ModelFile) -> None:
         target = self._target(model)
         if os.path.lexists(target):
-            if not os.path.samestat(target.lstat(), self._owned[model]):
+            current, saved = target.lstat(), self._owned[model]
+            if not os.path.samestat(current, saved) or (current.st_size, current.st_mtime_ns) != (saved.st_size, saved.st_mtime_ns):
                 raise PreparationError("model_conflict")
             target.unlink()
         del self._owned[model]
