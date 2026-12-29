@@ -171,12 +171,13 @@ class ModelPreparation:
         self._owned: dict[ModelFile, os.stat_result] = {}
         self._verified: dict[ModelFile, tuple[int, ...]] = {}
         self._published: set[ModelFile] = set()
+        self.listing_ready = True
         self._handoff_until = 0.0
 
     @property
     def busy(self) -> bool:
         # Allow the client to refresh its own list and hand off the generation even on a short idle lease.
-        return time.monotonic() < self._handoff_until or any(job.state == "pending" for job in self.jobs.values())
+        return self._lock.locked() or time.monotonic() < self._handoff_until or any(job.state == "pending" for job in self.jobs.values())
 
     def submit(self, body: dict) -> dict:
         key, files = parse_request(body)
@@ -266,6 +267,8 @@ class ModelPreparation:
 
     async def _prepare(self, job: Job, key: str) -> None:
         async with self._lock:
+            if not self.listing_ready:
+                raise PreparationError("refresh_failed")
             # The client's mirror can be stale. It can authorize every missing digest in one pass,
             # even while the first file is waiting for permission at the source.
             paths = {model: self._existing(model) for model in job.files}
@@ -316,8 +319,14 @@ class ModelPreparation:
                     self._verified[model] = _identity(self._owned_file(model))
                 await self._refresh(job.files, present=True)
             except BaseException:
-                for model in added:
-                    self._remove(model)
+                if added:
+                    # A cancelled refresh may already have scanned these files. Keep the gateway
+                    # closed to new Swarm requests until it confirms that the names are gone.
+                    self.listing_ready = False
+                    for model in added:
+                        self._remove(model)
+                    await asyncio.wait_for(self._refresh(tuple(added), present=False), 45)
+                    self.listing_ready = True
                 raise
             finally:
                 # Cancellation cannot kill blocking volume I/O. The thread can only write an unpublished

@@ -186,6 +186,9 @@ class Gateway:
             return web.json_response({"error": "SwarmUI is still starting", "error_id": "worker_starting"},
                                      status=503, headers={"Retry-After": "5"})
         prepare = request.path in (PREPARE_PATH, CANCEL_PATH)
+        if not prepare and self.preparation and not self.preparation.listing_ready:
+            return web.json_response({"error": "Model list unavailable", "error_id": "worker_refreshing"},
+                                     status=503, headers={"Retry-After": "1"})
         if not prepare and request.headers.get("Upgrade", "").lower() == "websocket":
             return await self._proxy_websocket(request)
         task = asyncio.current_task()

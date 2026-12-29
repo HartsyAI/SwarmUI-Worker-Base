@@ -414,7 +414,7 @@ def test_timeout_and_disk_reserve(worker, monkeypatch):
     asyncio.run(body())
 
 
-def test_cancel_during_refresh_removes_file_and_refreshes_for_next_lease(worker):
+def test_cancel_during_refresh_reconciles_listing_before_another_job(worker):
     async def body():
         real_call = worker.api.call
         scanned = asyncio.Event()
@@ -433,9 +433,39 @@ def test_cancel_during_refresh_removes_file_and_refreshes_for_next_lease(worker)
         await asyncio.wait_for(scanned.wait(), 3)
         assert worker.api.listed["LoRA"]
         worker.cancel(request["id"])
+        await worker.jobs[hashlib.sha256(request["id"].encode()).digest()].task
+        assert not worker.api.listed["LoRA"] and worker.listing_ready
+        assert not list(worker.root.rglob("*.safetensors"))
+        assert await finish(worker, manifest(key="b" * 32)) == {"state": "ready"}
         await worker.close()
         assert not worker.api.listed["LoRA"]
         assert not list(worker.root.rglob("*.safetensors"))
+    asyncio.run(body())
+
+
+def test_unconfirmed_rollback_blocks_stale_lists_and_new_preparations(worker):
+    async def body():
+        real_call = worker.api.call
+
+        async def fail_listing(route, data):
+            if route == "ListModels":
+                return {"error": "unavailable"}
+            return await real_call(route, data)
+
+        worker.api.call = fail_listing
+        (worker.cache / model()["sha256"]).write_bytes(b"abc")
+        assert (await finish(worker, manifest()))["state"] == "failed"
+        assert not worker.listing_ready and not list(worker.root.rglob("*.safetensors"))
+        sup = Supervisor(WorkerConfig.from_env({}))
+        sup.gateway.set_upstream_ready(True)
+        async with TestClient(TestServer(sup.gateway.make_app())) as client:
+            lease = await sup.begin_lease()
+            sup.gateway.preparation = worker
+            auth = {"Authorization": "Bearer " + lease.token}
+            assert (await client.post("/API/ListModels", headers=auth, json={})).status == 503
+            assert (await finish(worker, manifest(key="b" * 32)))["error"] == "refresh_failed"
+            worker.api.call = real_call
+            await worker.close()
     asyncio.run(body())
 
 
