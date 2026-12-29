@@ -210,14 +210,19 @@ def test_source_pending_respects_deadline_and_cancellation(worker):
         app.router.add_get("/{tail:.*}", serve)
         async with TestServer(app) as server:
             worker.source_url = str(server.make_url("")).rstrip("/")
-            request = manifest()
+            (worker.root / "Lora").mkdir()
+            (worker.root / "Lora/style.safetensors").write_bytes(b"abc")
+            vae = model("VAE", data=b"missing")
+            checkpoint = model("Stable-Diffusion", data=b"another")
+            request = manifest(model(), vae, checkpoint, model(name="alias.safetensors", data=b"missing"))
             worker.submit(request)
             await asyncio.wait_for(called.wait(), 3)
+            assert worker.submit(request) == {"state": "pending", "missing": [vae["sha256"], checkpoint["sha256"]]}
             assert worker.cancel(request["id"])["error"] == "cancelled"
             worker.timeout = .1
-            assert (await finish(worker, manifest(key="b" * 32)))["error"] == "timeout"
+            assert (await finish(worker, manifest(vae, key="b" * 32)))["error"] == "timeout"
             await worker.close()
-            assert not list(worker.root.iterdir())
+            assert list(worker.root.rglob("*.safetensors")) == [worker.root / "Lora/style.safetensors"]
     asyncio.run(body())
 
 
@@ -453,7 +458,7 @@ def test_gateway_is_lease_bound_and_cancels_missing_file(worker, tmp_path, caplo
             assert (await client.post(PREPARE_PATH, headers=auth, data=b"x" * 70000)).status == 413
             for _ in range(2):
                 response = await client.post(PREPARE_PATH, headers=auth, json=request)
-                assert response.status == 200 and await response.json() == {"state": "pending"}
+                assert response.status == 200 and (await response.json())["state"] == "pending"
             assert (await client.post(CANCEL_PATH, json={"id": request["id"]})).status == 401
             assert (await client.post(CANCEL_PATH, headers=auth, json={})).status == 400
             cancelled = await client.post(CANCEL_PATH, headers=auth, json={"id": request["id"]})

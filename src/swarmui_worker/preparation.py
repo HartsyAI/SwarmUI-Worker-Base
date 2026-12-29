@@ -145,9 +145,15 @@ class Job:
     task: Optional[asyncio.Task] = None
     state: str = "pending"
     error: str = ""
+    missing: tuple[str, ...] = ()
 
     def status(self) -> dict:
-        return {"state": self.state, **({"error": self.error} if self.error else {})}
+        result = {"state": self.state}
+        if self.state == "pending" and self.missing:
+            result["missing"] = list(self.missing)
+        if self.error:
+            result["error"] = self.error
+        return result
 
 
 class ModelPreparation:
@@ -203,7 +209,7 @@ class ModelPreparation:
     async def _run(self, job: Job, key: str) -> None:
         logs.register_secret(key)
         try:
-            await asyncio.wait_for(self._prepare(job.files, key), self.timeout)
+            await asyncio.wait_for(self._prepare(job, key), self.timeout)
         except asyncio.CancelledError:
             job.error = "cancelled"
         except asyncio.TimeoutError:
@@ -258,8 +264,12 @@ class ModelPreparation:
             await asyncio.sleep(2)
             await asyncio.to_thread(_verify, source, model, stop, temp)
 
-    async def _prepare(self, files: tuple[ModelFile, ...], key: str) -> None:
+    async def _prepare(self, job: Job, key: str) -> None:
         async with self._lock:
+            # The client's mirror can be stale. It can authorize every missing digest in one pass,
+            # even while the first file is waiting for permission at the source.
+            paths = {model: self._existing(model) for model in job.files}
+            job.missing = tuple(dict.fromkeys(model.sha256 for model, path in paths.items() if path is None))
             stop = threading.Event()
             added = []
             try:
@@ -267,8 +277,7 @@ class ModelPreparation:
                     staged = {}
                     copies = {}
                     remaining = MAX_BYTES - sum(f.size for f in self._owned)
-                    for model in files:
-                        existing = self._existing(model)
+                    for model, existing in paths.items():
                         if existing:
                             # Cache the result only in this lease and only for unchanged file identities.
                             self._verified[model] = await asyncio.to_thread(
@@ -305,7 +314,7 @@ class ModelPreparation:
                 # The temporary link is gone, so the inode change time now reflects just our private copy.
                 for model in added:
                     self._verified[model] = _identity(self._owned_file(model))
-                await self._refresh(files, present=True)
+                await self._refresh(job.files, present=True)
             except BaseException:
                 for model in added:
                     self._remove(model)
