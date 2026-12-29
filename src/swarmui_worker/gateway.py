@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import ssl
 import time
@@ -28,12 +29,14 @@ from multidict import CIMultiDict
 from yarl import URL
 
 from . import logs
+from .preparation import JOB_ID, ModelPreparation
 
 log = logging.getLogger("swarmui_worker.gateway")
 
 COOKIE_NAME = "swarmui_worker_token"
 WS_HEARTBEAT_SECONDS = 20.0
 URL_LOGIN_PARAM = "worker_token"
+PREPARE_PATH = "/worker/prepare-models"
 
 # Never forwarded upstream: hop-by-hop headers, plus our own credentials (SwarmUI never needs them and
 # must not log them) and client-supplied forwarding headers (SwarmUI trusts the socket address only).
@@ -91,6 +94,7 @@ class Gateway:
         self._requests: set[asyncio.Task] = set()
         self._client: Optional[aiohttp.ClientSession] = None
         self._runner: Optional[web.AppRunner] = None
+        self.preparation: Optional[ModelPreparation] = None
 
     # ── Token lifecycle ─────────────────────────────────────────────────────
 
@@ -180,14 +184,35 @@ class Gateway:
         if not self._upstream_ready:
             return web.json_response({"error": "SwarmUI is still starting", "error_id": "worker_starting"},
                                      status=503, headers={"Retry-After": "5"})
-        if request.headers.get("Upgrade", "").lower() == "websocket":
+        prepare = request.path == PREPARE_PATH or request.path.startswith(PREPARE_PATH + "/")
+        if not prepare and request.headers.get("Upgrade", "").lower() == "websocket":
             return await self._proxy_websocket(request)
         task = asyncio.current_task()
         self._requests.add(task)
         try:
+            if prepare:
+                return await self._prepare_models(request)
             return await self._proxy_http(request)
         finally:
             self._requests.discard(task)
+
+    async def _prepare_models(self, request: web.Request) -> web.Response:
+        preparation = self.preparation
+        if preparation is None:
+            return web.json_response({"state": "failed", "error": "disabled"}, status=404)
+        # Require the server-to-server credential here even if browser sign-in is enabled.
+        if not request.headers.get("Authorization", "").lower().startswith("bearer "):
+            return web.json_response({"state": "failed", "error": "unauthorized"}, status=401)
+        if request.method == "POST" and request.path == PREPARE_PATH:
+            try:
+                body = json.loads(await request.clone(client_max_size=65536).read())
+                return web.json_response(preparation.submit(body))
+            except (ValueError, RecursionError):
+                return web.json_response({"state": "failed", "error": "invalid_manifest"}, status=400)
+        key = request.path.removeprefix(PREPARE_PATH + "/")
+        if request.method == "DELETE" and JOB_ID.fullmatch(key):
+            return web.json_response(preparation.cancel(key))
+        return web.json_response({"state": "failed", "error": "unsupported_request"}, status=400)
 
     def _upstream_url(self, request: web.Request, scheme: str = "http") -> URL:
         """The upstream URL, still percent-encoded (so `?`, `#` and `%` in names survive), minus any login token."""

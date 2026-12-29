@@ -96,6 +96,10 @@ class WorkerConfig:
     are never written onto storage shared with other workers."""
     shadow_root: str
     """Where the private model tree is built."""
+    model_cache_root: str
+    """Optional read-only directory of staged files addressed by SHA-256. Serverless leases only."""
+    prepare_timeout: int
+    """Maximum wall time to wait for, copy and register a requested set of files."""
     idle_seconds: float
     """How long the worker may sit with no generation activity before it is released."""
     startup_grace_seconds: float
@@ -134,6 +138,17 @@ class WorkerConfig:
         if swarm_port == startup.public_port:
             raise ConfigError(f"SWARMUI_INTERNAL_PORT and the {TRANSPORT_KEY} public_port must differ")
         swarm_dir = env.get("SWARMUI_DIR", "/opt/swarmui")
+        shadow_models = _get_bool(env, "SWARMUI_SHADOW_MODELS", True)
+        shadow_root = env.get("SWARMUI_SHADOW_ROOT", "/tmp/swarmui-models")
+        cache_root = env.get("SWARMUI_MODEL_CACHE_ROOT", "").strip()
+        if cache_root:
+            if startup.worker_token or not shadow_models:
+                raise ConfigError("SWARMUI_MODEL_CACHE_ROOT requires serverless leases and SWARMUI_SHADOW_MODELS")
+            if not os.path.isabs(cache_root):
+                raise ConfigError("SWARMUI_MODEL_CACHE_ROOT must be absolute")
+            roots = (os.path.realpath(cache_root), os.path.realpath(shadow_root))
+            if os.path.commonpath(roots) in roots:
+                raise ConfigError("SWARMUI_MODEL_CACHE_ROOT and SWARMUI_SHADOW_ROOT must not overlap")
         tls_cert = env.get("SWARMUI_TLS_CERT", "").strip()
         tls_key = env.get("SWARMUI_TLS_KEY", "").strip()
         if bool(tls_cert) != bool(tls_key):
@@ -150,8 +165,10 @@ class WorkerConfig:
             model_root=env.get("SWARMUI_MODEL_ROOT", "").strip(),
             volume_path=startup.volume_path or "",
             volume_mounts=volume_mounts(env),
-            shadow_models=_get_bool(env, "SWARMUI_SHADOW_MODELS", True),
-            shadow_root=env.get("SWARMUI_SHADOW_ROOT", "/tmp/swarmui-models"),
+            shadow_models=shadow_models,
+            shadow_root=shadow_root,
+            model_cache_root=cache_root,
+            prepare_timeout=_get_int(env, "SWARMUI_PREPARE_TIMEOUT", 600, 15, 3600),
             idle_seconds=_get_float(env, "SWARMUI_IDLE_SECONDS", 120.0, 5.0),
             startup_grace_seconds=_get_float(env, "SWARMUI_STARTUP_GRACE_SECONDS", 600.0, 5.0),
             max_seconds=_get_float(env, "SWARMUI_MAX_LEASE_SECONDS", 3600.0, 0.0),
