@@ -87,6 +87,9 @@ The worker keeps this value out of its logs, and out of the environment of Swarm
 | `SWARMUI_VOLUME_MOUNTS` | *(none)* | Where the provider usually mounts a volume: absolute paths separated by `:`. Searched for a Models folder when the worker config has no `volume_path`. Provider images set it. |
 | `SWARMUI_SHADOW_MODELS` | `true` | Read models through a private symlink tree (see above). |
 | `SWARMUI_SHADOW_ROOT` | `/tmp/swarmui-models` | Where that tree is built. It is wiped on start, so it must not overlap the model root. |
+| `SWARMUI_MODEL_CACHE_ROOT` | *(disabled)* | Absolute path to a directory of [staged model files](#preparing-models-during-a-lease). Requires a serverless lease and the private model tree. |
+| `SWARMUI_MODEL_SOURCE_URL` | *(disabled)* | Alternative HTTPS origin for [remote staging](#preparing-models-during-a-lease). Configure only one source. |
+| `SWARMUI_PREPARE_TIMEOUT` | `600` | Seconds to wait for a complete preparation request, including the queue, storage, copy and refresh. Range 15–3600. |
 | `SWARMUI_IDLE_SECONDS` | `120` | Release a lease after this long with no generation activity. Leases only: it does nothing in standalone mode. |
 | `SWARMUI_STARTUP_GRACE_SECONDS` | `600` | How long a new lease may wait for its first generation. Leases only. |
 | `SWARMUI_MAX_LEASE_SECONDS` | `3600` | Longest lease (0 means no limit). Never interrupts a running generation; set the provider's execution timeout above it. Leases only. |
@@ -99,6 +102,36 @@ The worker keeps this value out of its logs, and out of the environment of Swarm
 | `SWARMUI_DIR` | `/opt/swarmui` | The SwarmUI install. Outputs under its `Output` folder are wiped between leases. |
 | `SWARMUI_LOG_JSON` / `SWARMUI_LOG_LEVEL` | `true` / `INFO` | JSON log lines for collectors, and the log level. Tokens are always redacted. |
 | `SWARMUI_SWARM_LOG_LEVEL` | SwarmUI's default | SwarmUI's own log level (`debug`, `info`, `warning`, ...). `debug` shows what its backends do while they start, including ComfyUI's output. |
+
+### Preparing models during a lease
+
+To let a serverless client prepare missing files on a running worker, configure one source. Use the private model tree and only stage models the lease holder may use. A worker can start empty if the provider allows it.
+
+- **Mounted volume.** Set `SWARMUI_MODEL_CACHE_ROOT` to the staging directory, for example `/runpod-volume/ModelCache/v1`. Keep it separate from both `Models` and the private tree. Publish each complete file under its lowercase SHA-256 digest, with no extension. The worker reads this directory and never modifies it. A stale or incomplete object gets one fresh read after two seconds.
+- **HTTPS.** Set `SWARMUI_MODEL_SOURCE_URL` to a trusted origin such as `https://storage.example.org`. The worker sends `GET /api/placements/cache/content/{sha256}` with the request ID in `X-Preparation-Id`. The source must authorize that ID for the requested digest and return the raw file with status 200 and an exact `Content-Length`. The worker retries 404 and 409 within the preparation deadline and refuses redirects. Use an unpredictable ID for each request and keep it out of logs.
+
+Use the lease's `Authorization: Bearer` header for these calls. Send `POST /worker/prepare-models` with a fresh 32-character lowercase hex ID and the files needed by a generation. For example, a request for a LoRA has this shape (replace the example digest and size with the actual values).
+
+```json
+{
+  "id": "ab12ab12ab12ab12ab12ab12ab12ab12",
+  "files": [{
+    "type": "LoRA",
+    "name": "portraits/ink.safetensors",
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "size": 12345678
+  }]
+}
+```
+
+Repeat the same POST to poll. While `state` is `pending`, the worker waits for the files, copies them to private disk, verifies sizes and full-file hashes, and refreshes SwarmUI. When `state` is `ready`, SwarmUI has listed each file. Refresh any mirrored listings on the client and dispatch to this worker. A `failed` response includes an `error` code. Use a new ID to retry. To cancel pending work, send `POST /worker/cancel-model-preparation` with only the `id` field in the JSON body. Ready files remain available for other generations in the lease.
+
+- Types are `Stable-Diffusion`, `Diffusion-Models`, `LoRA` and `VAE`. Use a relative `.safetensors` name, with forward slashes between folders. SwarmUI lists files in `diffusion_models` under `Stable-Diffusion`.
+- A pending reply can include `missing`, a list of requested digests the worker needs to fetch based on its actual files. A client can use this to grant access to just those files even if its last model listing is stale.
+- The worker verifies an existing file in place. If more than one checkpoint folder holds the requested name, preparation fails. For the rest of the lease the worker reuses a verification only while the file's identity, size and timestamps match.
+- Each request can name up to 32 files totaling 64 GiB. The worker allows eight pending requests and 256 IDs per lease. It caps staged copies at 64 GiB per lease and reserves 1 GiB of free disk. Allow enough container disk for your models. Existing files must match and are never replaced.
+- Pending work and a 15-second handoff after success protect against idle release. The maximum lease duration still applies. Polling alone never extends the lease.
+- At lease end, the worker cancels pending requests, removes its own copies, asks the backends to release cached weights, then checks that the files disappeared from SwarmUI. A worker that cannot confirm cleanup retires.
 
 ### Where the models come from
 

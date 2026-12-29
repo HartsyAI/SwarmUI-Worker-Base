@@ -30,8 +30,9 @@ from typing import Any, Mapping, Optional
 from . import logs
 from .config import WorkerConfig, generate_token
 from .gateway import Gateway
-from .idle import REASON_EXITED, REASON_UNRESPONSIVE, IdleMonitor, is_busy
-from .models import MODELS_NONE, ModelState, prepare_model_root
+from .idle import REASON_EXITED, REASON_IDLE, REASON_NEVER_USED, REASON_UNRESPONSIVE, IdleMonitor, is_busy
+from .models import MODELS_NONE, ModelState, build_shadow_tree, prepare_model_root
+from .preparation import ModelPreparation
 from .swarm import SwarmApi, SwarmProcess, write_settings
 
 log = logging.getLogger("swarmui_worker.supervisor")
@@ -134,6 +135,7 @@ class Supervisor:
         self._retired = False
         self._model_state = ModelState(MODELS_NONE, "", 0)
         self._backend_state = BackendState(BACKENDS_UNKNOWN)
+        self._original_models = ""
 
     async def start(self) -> None:
         """Prepares models and settings, starts the gateway and SwarmUI, and waits for SwarmUI and then its backends.
@@ -145,6 +147,15 @@ class Supervisor:
         model_root, self._model_state = await asyncio.to_thread(
             prepare_model_root, self.config.model_root, self.config.shadow_models, self.config.shadow_root,
             os.path.join(self.config.swarm_dir, "Models"), self.config.volume_path, self.config.volume_mounts)
+        if self.config.model_cache_root or self.config.model_source_url:
+            if model_root:
+                self._original_models = self._model_state.root
+            else:
+                # A volume may contain only staged objects. Keep any baked models visible but never
+                # write to the image's own model tree, even when it is the only source at startup.
+                self._original_models = os.path.join(self.config.swarm_dir, "Models")
+                model_root = self.config.shadow_root
+                await asyncio.to_thread(build_shadow_tree, self._original_models, model_root)
         write_settings(self.config.swarm_dir, model_root, self.config.shadow_models)
         if self.config.token:
             await self.gateway.set_token(self.config.token)
@@ -211,6 +222,10 @@ class Supervisor:
         if self._lease_active:
             raise RuntimeError("A lease is already active on this worker")
         token = self.config.token or generate_token()
+        if self.config.model_cache_root or self.config.model_source_url:
+            self.gateway.preparation = ModelPreparation(self.config.model_cache_root, self.config.shadow_root,
+                                                        self._original_models, self.api, self.config.prepare_timeout,
+                                                        self.config.model_source_url)
         await self.gateway.set_token(token)
         self._lease_number += 1
         self._lease_active = True
@@ -263,6 +278,9 @@ class Supervisor:
                               unresponsive_after)
                     return REASON_UNRESPONSIVE
             reason = monitor.release_reason()
+            if reason in (REASON_IDLE, REASON_NEVER_USED) and self.gateway.preparation and self.gateway.preparation.busy:
+                # Preparation is bounded independently and never extends the provider's maximum lease.
+                reason = None
             if reason is not None:
                 log.info("Lease %d releasing: %s", self._lease_number, reason)
                 return reason
@@ -284,6 +302,13 @@ class Supervisor:
             # Unconfirmed: never hand this worker to anyone else. The provider replaces it.
             log.error("Could not interrupt generations at lease end (%s); retiring this worker", ex)
             self._retired = True
+        if self.gateway.preparation:
+            try:
+                await self.gateway.preparation.close()
+            except Exception:
+                log.exception("Could not confirm prepared models were removed, retiring this worker")
+                self._retired = True
+            self.gateway.preparation = None
         await asyncio.to_thread(self._wipe_outputs)
         # SwarmUI's error lines can name what the lease generated; the next holder must not be shown them.
         self._errors.clear()
@@ -320,8 +345,12 @@ class Supervisor:
         """Stops the gateway and SwarmUI."""
         self._stopping = True
         await self.gateway.stop()
-        await self.process.stop()
-        await self.api.close()
+        try:
+            if self.gateway.preparation:
+                await self.gateway.preparation.close()
+        finally:
+            await self.process.stop()
+            await self.api.close()
 
 
 class BackgroundSupervisor:
